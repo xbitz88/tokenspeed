@@ -99,7 +99,6 @@ from tokenspeed.runtime.sampling.backends.base import (
     SamplingBackendConfig,
     SpeculativeSamplingPools,
 )
-from tokenspeed.runtime.sampling.registry import register_backend
 from tokenspeed.runtime.sampling.sampling_params import _SAMPLING_EPS, SamplingParams
 from tokenspeed.runtime.sampling.tree_verify import accepted_path_rows
 from tokenspeed.runtime.sampling.utils import gather_token_logprobs_torch
@@ -384,6 +383,11 @@ class SonicSamplingBackend(SamplingBackend):
 
     def _vocab_shard(self, shard: SampledVocabShard) -> sonic.VocabShard:
         """The launch's view of ``shard``: its slice of the vocabulary and the gather of every rank's candidates."""
+        if shard.softcap_form not in (None, "sigmoid"):
+            raise ValueError(
+                f"sonic caps vocab shards in the fused sigmoid form, not "
+                f"{shard.softcap_form}"
+            )
         return sonic.VocabShard(
             vocab_start=shard.vocab_start,
             logit_scale=shard.logit_scale,
@@ -1125,6 +1129,3 @@ class SonicSamplingBackend(SamplingBackend):
     def accepted_path(self, bs: int, num_nodes: int) -> torch.Tensor:
         rows = self._tree_rows
         return self._tree_pack[rows : rows + bs * num_nodes].view(bs, num_nodes)
-
-
-register_backend("sonic", SonicSamplingBackend)

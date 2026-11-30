@@ -58,7 +58,7 @@ key_span Keys(const std::vector<std::string>& v) {
 
 TEST(RequestPromptHashesTest, RepeatedQueriesKeepTheFullInputPageChain) {
     Request request(RequestSpec{.request_id = "prompt", .tokens = {1, 2, 3, 4, 5, 6, 7, 8, 9}},
-                    /*prefix_granularity=*/4, Role::kFused);
+                    /*prefix_granularity=*/4, /*awaits_bootstrap=*/false);
     const std::string first = HashPrefixPage(Tokens({1, 2, 3, 4}), "");
     const std::string second = HashPrefixPage(Tokens({5, 6, 7, 8}), first);
     const std::vector<std::string> expected{first, second};
@@ -70,7 +70,7 @@ TEST(RequestPromptHashesTest, RepeatedQueriesKeepTheFullInputPageChain) {
 
 TEST(RequestPromptHashesTest, AnAlignedInputKeepsItsLastFullPageForDecodeRoleMatching) {
     Request request(RequestSpec{.request_id = "decode", .tokens = {1, 2, 3, 4}},
-                    /*prefix_granularity=*/2, Role::kD);
+                    /*prefix_granularity=*/2, /*awaits_bootstrap=*/true);
     const std::string first = HashPrefixPage(Tokens({1, 2}), "");
     const std::string second = HashPrefixPage(Tokens({3, 4}), first);
     const auto hashes = request.PromptPrefixHashes();
@@ -79,7 +79,7 @@ TEST(RequestPromptHashesTest, AnAlignedInputKeepsItsLastFullPageForDecodeRoleMat
 
 TEST(RequestPromptHashesTest, AShortInputHasNoFullPageHashes) {
     Request request(RequestSpec{.request_id = "short", .tokens = {1, 2, 3}},
-                    /*prefix_granularity=*/4, Role::kFused);
+                    /*prefix_granularity=*/4, /*awaits_bootstrap=*/false);
     EXPECT_TRUE(request.PromptPrefixHashes().empty());
     EXPECT_TRUE(request.PromptPrefixHashes().empty());
 }
@@ -104,7 +104,7 @@ struct SpanRecording {
 TEST(RequestPromptHashesTest, APromptsFirstLookupIsProfiledAsHashingEvenWithoutACompletePage) {
     const SpanRecording recording;
     Request short_prompt(RequestSpec{.request_id = "short", .tokens = {1, 2, 3}},
-                         /*prefix_granularity=*/4, Role::kFused);
+                         /*prefix_granularity=*/4, /*awaits_bootstrap=*/false);
     EXPECT_TRUE(short_prompt.PromptPrefixHashes().empty());
     EXPECT_EQ(recorded_spans, std::vector<std::string>{"ComputePrefixHashes"});
     // A lookup the chain already covers hashes nothing.
@@ -112,7 +112,7 @@ TEST(RequestPromptHashesTest, APromptsFirstLookupIsProfiledAsHashingEvenWithoutA
     EXPECT_EQ(recorded_spans.size(), 1U);
 
     Request long_prompt(RequestSpec{.request_id = "long", .tokens = {1, 2, 3, 4, 5, 6, 7, 8, 9}},
-                        /*prefix_granularity=*/2, Role::kFused);
+                        /*prefix_granularity=*/2, /*awaits_bootstrap=*/false);
     long_prompt.PromptPrefixHashes(1);
     long_prompt.PromptPrefixHashes(1);
     long_prompt.PromptPrefixHashes();
@@ -122,7 +122,7 @@ TEST(RequestPromptHashesTest, APromptsFirstLookupIsProfiledAsHashingEvenWithoutA
 
 TEST(RequestPromptHashesTest, BoundedStorageThenAdmissionAndPublicationShareTheSameChain) {
     Request request(RequestSpec{.request_id = "bounded", .tokens = {1, 2, 3, 4, 5, 6, 7, 8, 9}},
-                    /*prefix_granularity=*/2, Role::kFused);
+                    /*prefix_granularity=*/2, /*awaits_bootstrap=*/false);
     const auto expected = ComputePrefixHashes(request.FullPrefixPages(false), "");
     const auto bounded = request.PromptPrefixHashes(2);
     EXPECT_EQ(std::vector<std::string>(bounded.begin(), bounded.end()),
@@ -145,7 +145,8 @@ TEST(RequestPromptHashesTest, BoundedStorageThenAdmissionAndPublicationShareTheS
 TEST(RequestPromptHashesTest, ABoundedSpanStaysValidAfterLaterCallsExtendTheChain) {
     std::vector<std::int32_t> tokens(33);
     for (std::size_t i = 0; i < tokens.size(); ++i) tokens[i] = static_cast<std::int32_t>(i);
-    Request request(RequestSpec{.request_id = "stable", .tokens = tokens}, /*prefix_granularity=*/2, Role::kFused);
+    Request request(RequestSpec{.request_id = "stable", .tokens = tokens}, /*prefix_granularity=*/2,
+                    /*awaits_bootstrap=*/false);
     const auto expected = ComputePrefixHashes(request.FullPrefixPages(false), "");
     ASSERT_EQ(expected.size(), 16);
     const auto bounded = request.PromptPrefixHashes(1);
@@ -162,7 +163,7 @@ TEST(RequestPromptHashesTest, ABoundedSpanStaysValidAfterLaterCallsExtendTheChai
 
 TEST(RequestPromptHashesTest, PublicationWithoutAdmissionHashesOnlyCompletedPages) {
     Request request(RequestSpec{.request_id = "uncached", .tokens = {1, 2, 3, 4, 5}},
-                    /*prefix_granularity=*/2, Role::kFused);
+                    /*prefix_granularity=*/2, /*awaits_bootstrap=*/false);
     std::vector<std::string> completed;
     request.AppendPrefixHashes(completed, 0);
     EXPECT_TRUE(completed.empty());
@@ -179,7 +180,8 @@ TEST(RequestPromptHashesTest, PageByPageAppendsGrowTheCompletedChainGeometricall
     std::vector<std::int32_t> tokens(2 * kPages);
     std::iota(tokens.begin(), tokens.end(), 0);
     for (const bool prompt_hashed : {false, true}) {
-        Request request(RequestSpec{.request_id = "grow", .tokens = tokens}, /*prefix_granularity=*/2, Role::kFused);
+        Request request(RequestSpec{.request_id = "grow", .tokens = tokens}, /*prefix_granularity=*/2,
+                        /*awaits_bootstrap=*/false);
         if (prompt_hashed) {
             ASSERT_EQ(request.PromptPrefixHashes().size(), kPages);
         }
@@ -440,6 +442,44 @@ TEST(HashPrefixPageTest, FramingDisambiguatesEmptyPriorFromChainedPage) {
     EXPECT_NE(as_page0, as_chained);
 }
 
+// Digests of the hasher that absorbed one token per update, before tokens
+// went in as one buffer and the chain as raw digests: hashes published by
+// older builds stay valid prefix-cache, KV-event and storage identities.
+TEST(HashPrefixPageTest, KnownDigestsAreUnchanged) {
+    const std::vector<std::int32_t> edge = {
+        0, 1, -1, std::numeric_limits<std::int32_t>::min(), std::numeric_limits<std::int32_t>::max(), 256, 65536, 7};
+    const std::string first = HashPrefixPage(Tokens(edge), "");
+    EXPECT_EQ(first, "78cb08b7e6af3f06585a4ce00ad942759c67e9ee529331ee3d96b55b9c43ee1b");
+    EXPECT_EQ(HashPrefixPage(Tokens(edge), first), "0599cee90211c7aa885f8503aa90c108893a0ec7aa9683922a438dc9f6eef9df");
+    const std::vector<std::string> extra = {"lora-A", "", "salt"};
+    EXPECT_EQ(HashPrefixPage(Tokens(edge), first, Keys(extra)),
+              "f9213804c94467f7701b5eb1487730dc466546571bbdff1e09958e8fc3ac7ea0");
+
+    // Three 256-token pages of negative and positive ids.
+    std::vector<std::int32_t> tokens(3 * 256);
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        tokens[i] = static_cast<std::int32_t>(i) * 7919 - 1000000;
+    }
+    std::vector<token_span> pages;
+    for (std::size_t p = 0; p < 3; ++p) {
+        pages.emplace_back(tokens.data() + 256 * p, 256);
+    }
+    EXPECT_EQ(ComputePrefixHashes(pages, ""),
+              (std::vector<std::string>{"def7ea1a1a9adc0094dcbe942003a2c34513615152ffd203fd4179bdef1ce470",
+                                        "1497b6aa73ab961101b9edb2f8452b8e0db05c7c0f0ba6ea45eb39a3f20ed697",
+                                        "9e76a9c2b23e51a8392c015ee88d4b5d9ca7cb017ebfda234f410a6273f95f56"}));
+    // An uppercase initial prior decodes like its lowercase form.
+    EXPECT_EQ(ComputePrefixHashes(pages, "00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF"),
+              (std::vector<std::string>{"880bfc2f3405663cc27157a067be4bb3665fd7058fd877450956757e3657ef34",
+                                        "59de7812a30536a97c7add7ff98dc6134b0aad0cffe01a4a089583fccfcc0793",
+                                        "4fd45b2c634f417691f2fe9c1802977d61e95e3950030b29dae5e6b772510ee6"}));
+    // Tails of the second page under the first page's hash.
+    EXPECT_EQ(HashPrefixPage(token_span(tokens.data() + 256, 1), ComputePrefixHashes(pages, "")[0]),
+              "57efba6ebc3e56375f9ee2a58181c2f3e0225dcdc283ddd8a5140f729ea8f404");
+    EXPECT_EQ(HashPrefixPage(token_span(tokens.data() + 256, 255), ComputePrefixHashes(pages, "")[0]),
+              "88072b4958ed57ae8df90a9d253a8513ac714b4791439df4e1e6e7faf65506c5");
+}
+
 // A 4-byte extra key must not produce the same stream as count(1) + len(4) +
 // the key's LE int32 folded back into the token list.
 TEST(HashPrefixPageTest, FramingDisambiguatesTokensFromExtraKeys) {
@@ -521,6 +561,32 @@ TEST(ComputePrefixHashesTest, MatchesManualRollingChain) {
     EXPECT_EQ(got[0], h0);
     EXPECT_EQ(got[1], h1);
     EXPECT_EQ(got[2], h2);
+}
+
+// The chain feeds each page the previous page's raw digest; HashPrefixPage
+// decodes the same bytes from that page's hex hash.
+TEST(ComputePrefixHashesTest, RawDigestChainEqualsHexPriorChain) {
+    std::vector<std::int32_t> tokens(7 * 64 + 5);
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        tokens[i] = static_cast<std::int32_t>(i * 40503u) - 7;
+    }
+    std::vector<token_span> pages;
+    for (std::size_t start = 0; start + 64 <= tokens.size(); start += 64) {
+        pages.emplace_back(tokens.data() + start, 64);
+    }
+    const std::vector<std::string> salt = {"salt"};
+    const std::vector<key_span> extra = {Keys(salt), key_span{}, Keys(salt)};
+    for (const std::string& prior : {std::string{}, HashPrefixPage(Tokens({3}), ""), std::string{"ABCDEF0"}}) {
+        const std::vector<std::string> got = ComputePrefixHashes(pages, prior, extra);
+        ASSERT_EQ(got.size(), pages.size());
+        std::string expected_prior = prior;
+        for (std::size_t i = 0; i < pages.size(); ++i) {
+            const key_span keys = i < extra.size() ? extra[i] : key_span{};
+            const std::string expected = HashPrefixPage(pages[i], expected_prior, keys);
+            EXPECT_EQ(got[i], expected) << "page " << i << " under prior '" << prior << "'";
+            expected_prior = expected;
+        }
+    }
 }
 
 TEST(ComputePrefixHashesTest, SamePageDifferentPrefixDiffers) {

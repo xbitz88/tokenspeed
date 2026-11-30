@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 if TYPE_CHECKING:
+    from tokenspeed.runtime.execution._draft_overlap import RoundFence
     from tokenspeed.runtime.grammar.capturable_grammar import (
         GrammarStepCompletion,
     )
@@ -232,6 +233,8 @@ class PlannedForward:
             no later scheduler activity can reach it.
         sampling_params_list: Per-slot sampling params, gathered by the loop.
             Read-only for the request's lifetime.
+        admission_ids: Immutable identities aligned with the forward's requests.
+            A new admission gets a new identity even when its rid is reused.
         dp_metadata: CPU-gathered DP metadata, None outside DP. A frozen
             dataclass of plain lists.
         grammar_inputs: Per-batch grammar state, None when no request in the
@@ -255,6 +258,7 @@ class PlannedForward:
     """
 
     forward_op: Any
+    admission_ids: tuple[int, ...]
     sampling_params_list: list
     dp_metadata: "DpForwardMetadata | None"
     grammar_inputs: Any
@@ -272,7 +276,9 @@ class ForwardLogprobs:
     tokens': the planned prompt rows' (``ForwardContext.input_logprob_rows``),
     and the top-k alternatives of those rows and of the prefill rows' sampled
     tokens (``ForwardContext.sampled_top_k``). A forward that asked for none of
-    them -- every captured graph among them -- returns None in its place.
+    them returns None in its place. Captured decode graphs may carry fixed-width
+    full-vocabulary binary rows and their sampled logprobs; prompt/top-logprob
+    lists remain eager-only.
     """
 
     input_token_logprobs: torch.Tensor | None = None
@@ -280,6 +286,8 @@ class ForwardLogprobs:
     input_top_logprobs_idx: torch.Tensor | None = None
     output_top_logprobs_val: torch.Tensor | None = None
     output_top_logprobs_idx: torch.Tensor | None = None
+    full_vocab_topk: torch.Tensor | None = None
+    full_vocab_logprobs: torch.Tensor | None = None
 
     @classmethod
     def of(cls, logits_output: Any) -> ForwardLogprobs | None:
@@ -290,6 +298,8 @@ class ForwardLogprobs:
             input_top_logprobs_idx=logits_output.input_top_logprobs_idx,
             output_top_logprobs_val=logits_output.sampled_top_logprobs_val,
             output_top_logprobs_idx=logits_output.sampled_top_logprobs_idx,
+            full_vocab_topk=logits_output.full_vocab_topk,
+            full_vocab_logprobs=logits_output.full_vocab_logprobs,
         )
         return None if logprobs.is_empty() else logprobs
 
@@ -298,12 +308,38 @@ class ForwardLogprobs:
 
     def to_host(self) -> ForwardLogprobs:
         """Non-blocking D2H copies, landed by the result's copy event."""
-        return ForwardLogprobs(
-            **{
-                name: None if value is None else value.to("cpu", non_blocking=True)
-                for name, value in vars(self).items()
-            }
-        )
+        fields = dict(vars(self))
+        rows, sampled = fields.pop("full_vocab_topk"), fields.pop("full_vocab_logprobs")
+        landed = {}
+        for name, value in fields.items():
+            # Preserve ordinary logprob copies, including CPU storage reuse.
+            landed[name] = None if value is None else value.to("cpu", non_blocking=True)
+        if rows is not None:
+            if sampled is None or sampled.shape != rows.shape[:1]:
+                raise ValueError("binary rows must have one sampled logprob per row")
+            n, width = rows.shape
+            if (
+                rows.stride() != (width + 1, 1)
+                or sampled.stride() != (width + 1,)
+                or (
+                    n > 0
+                    and sampled.data_ptr()
+                    != rows.data_ptr() + width * rows.element_size()
+                )
+            ):
+                raise ValueError(
+                    "binary rows and sampled scores must share the packed output"
+                )
+            packed = rows.as_strided((n, width + 1), (width + 1, 1))
+            host = torch.empty(
+                packed.shape, dtype=torch.int32, device="cpu", pin_memory=True
+            )
+            host.copy_(packed, non_blocking=True)
+            landed["full_vocab_topk"] = host[:, :-1]
+            landed["full_vocab_logprobs"] = host[:, -1].view(torch.float32)
+        elif sampled is not None:
+            raise ValueError("sampled full-vocabulary scores require binary rows")
+        return ForwardLogprobs(**landed)
 
 
 @dataclass
@@ -323,7 +359,7 @@ class ModelExecutionResult:
     """
 
     output_tokens: torch.Tensor
-    copy_event: torch.cuda.Event | None = None
+    copy_event: torch.cuda.Event | RoundFence | None = None
     output_lengths: torch.Tensor | None = None
     grammar_completion: GrammarStepCompletion | None = None
     # Per-position fp32 logprob of the sampled token, same layout as output_tokens.
@@ -338,6 +374,11 @@ class ModelExecutionResult:
     next_input_ids: torch.Tensor | None = None
     # Per-request NaN-guard flags (int32, [bs]); None when the guard is disabled.
     output_nan_flags: torch.Tensor | None = None
+    # Per-request device verdicts (int32, [bs]): 0 while the request runs,
+    # REQUEST_ENDED once the device ended it, REQUEST_ENDED_INCOMPLETE when a
+    # deferred decode state could not be completed (tokenspeed_kernel.ops.
+    # metadata.stop_conditions); None from a forward that reports none.
+    output_request_ends: torch.Tensor | None = None
     # Optional verify-input snapshot used by speculative diagnostics. Layout is
     # [batch, verify_width]: anchor followed by draft candidate token ids.
     spec_candidate_tokens: torch.Tensor | None = None
@@ -354,10 +395,12 @@ class ModelExecutionResult:
     input_top_logprobs_idx: torch.Tensor | None = None
     output_top_logprobs_val: torch.Tensor | None = None
     output_top_logprobs_idx: torch.Tensor | None = None
+    full_vocab_topk: torch.Tensor | None = None
+    full_vocab_logprobs: torch.Tensor | None = None
     _synced: bool = field(default=False, init=False, repr=False, compare=False)
 
     def sync(self) -> None:
-        """Block until this result's D2H copy has landed.
+        """Block until output copies and any retained draft tail have completed.
 
         Called exactly once, by the commit (``HostDataPlane.complete``) — the
         single gate between the forward thread and the control plane.

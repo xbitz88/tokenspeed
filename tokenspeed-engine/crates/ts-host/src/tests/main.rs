@@ -28,7 +28,7 @@ use std::{
 
 use tokio::signal::unix::{signal, SignalKind};
 
-use super::{finish_serving, parse_args, HostError, LauncherFailure, LoopError};
+use super::{finish_serving, HostError, LauncherFailure, LoopError};
 
 const CHILD: &str = "TS_HOST_SIGNAL_TEST_CHILD";
 const SIGNAL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -85,6 +85,37 @@ pub(super) fn run_in_child(test: &str, child: impl FnOnce()) {
         return;
     }
     assert!(test_child(test).wait().success());
+}
+
+/// Capture a real process-exit path while keeping failure cleanup bounded.
+pub(super) fn captured_child(test: &str) -> std::process::Output {
+    let mut child = TestChild(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env(CHILD, test)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stdout = child.0.stdout.take().unwrap();
+    let mut stderr = child.0.stderr.take().unwrap();
+    let out = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).unwrap();
+        bytes
+    });
+    let err = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes).unwrap();
+        bytes
+    });
+    let status = child.wait();
+    std::process::Output {
+        status,
+        stdout: out.join().unwrap(),
+        stderr: err.join().unwrap(),
+    }
 }
 
 #[derive(Clone)]
@@ -456,21 +487,52 @@ trace_provider = resolve
 }
 
 #[test]
-fn logging_mode_is_explicit_and_validated() {
-    let args = |mode: &str| {
-        [
-            "--python",
-            "python3",
-            "--control-fd",
-            "3",
-            "--enable-async-logging",
-            mode,
-        ]
-        .map(str::to_owned)
-        .into_iter()
+fn bootstrap_selects_the_memory_protocol_for_the_rank() {
+    use pyo3::{
+        prelude::*,
+        types::{PyModule, PyString},
     };
-    assert!(parse_args(args("true")).unwrap().enable_async_logging);
-    assert!(!parse_args(args("false")).unwrap().enable_async_logging);
-    assert!(parse_args(args("yes")).is_err());
-    assert!(parse_args(args("true").take(4)).is_err());
+
+    run_in_child(
+        "tests::bootstrap_selects_the_memory_protocol_for_the_rank",
+        || {
+            Python::initialize();
+            Python::attach(|py| {
+                let outbox = PyString::new(py, "outbox");
+                let spans = PyString::new(py, "host spans");
+                let peer = PyString::new(py, "peer");
+                let shared = PyString::new(py, "shared L2");
+                let source = c"def prepare_bootstrap(fd):\n    return capability, lambda outbox, protocol, spans, peer, shared: (fd, outbox, protocol, spans, peer, shared)";
+                let module =
+                    PyModule::from_code(py, source, c"bootstrap_test.py", c"bootstrap_test")
+                        .unwrap();
+                for capability in [false, true] {
+                    module.setattr("capability", capability).unwrap();
+                    let (worker, enabled) = super::bootstrap_worker(
+                        &module,
+                        7,
+                        outbox.as_any(),
+                        spans.as_any(),
+                        peer.as_any(),
+                        shared.as_any(),
+                    )
+                    .unwrap();
+                    assert_eq!(enabled, capability);
+                    assert_eq!(
+                        worker
+                            .extract::<(i32, String, u32, String, String, String)>()
+                            .unwrap(),
+                        (
+                            7,
+                            "outbox".to_owned(),
+                            if capability { 3 } else { 2 },
+                            "host spans".to_owned(),
+                            "peer".to_owned(),
+                            "shared L2".to_owned()
+                        )
+                    );
+                }
+            });
+        },
+    );
 }

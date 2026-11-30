@@ -34,6 +34,8 @@ from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=30, suite="runtime-1gpu")
 
+from test.runtime.cache_pool_test_utils import make_mha_pool_for_groups
+
 from tokenspeed.runtime.configs.model_config import _is_dflash2_mla
 from tokenspeed.runtime.execution.drafter import get_drafter_impl
 from tokenspeed.runtime.execution.drafter.dflash import DFlash
@@ -41,9 +43,6 @@ from tokenspeed.runtime.execution.drafter.dflash2 import DFlash2
 from tokenspeed.runtime.execution.drafter.dspark import DSpark
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.forward_step import prepare_draft_extend_metadata
-
-# Imported for its register_backend() side effects on _BACKEND_REGISTRY.
-from tokenspeed.runtime.layers.attention import backends  # noqa: F401
 from tokenspeed.runtime.layers.attention.backends.paged.base import (
     PagedAttentionBackend,
 )
@@ -54,7 +53,11 @@ from tokenspeed.runtime.layers.attention.backends.paged.router import CacheGroup
 from tokenspeed.runtime.layers.attention.configs.base import (
     resolve_speculative_num_tokens,
 )
-from tokenspeed.runtime.layers.attention.registry import _BACKEND_REGISTRY
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
+from tokenspeed.runtime.layers.attention.registry import (
+    _BACKEND_REGISTRY,
+    _get_backend_cls,
+)
 from tokenspeed.runtime.layers.dense.unquant import UnquantizedLinearMethod
 from tokenspeed.runtime.layers.linear import ReplicatedLinear
 from tokenspeed.runtime.layers.paged_attention import PagedAttention
@@ -449,8 +452,9 @@ def _sink_validator(*sinks: int, supported: bool, backend: str) -> DFlash:
 def test_only_the_documented_backends_apply_per_layer_sliding_windows() -> None:
     claiming = {
         name
-        for name, (_, backend_cls) in _BACKEND_REGISTRY.items()
-        if backend_cls.supports_layer_sliding_window
+        for name, (archs, _) in _BACKEND_REGISTRY.items()
+        for arch in archs
+        if _get_backend_cls(name, arch).supports_layer_sliding_window
     }
 
     assert claiming == _WINDOW_AWARE_BACKENDS & set(_BACKEND_REGISTRY)
@@ -757,7 +761,7 @@ def test_a_mixed_batch_derives_draft_lengths_without_reading_the_device() -> Non
     )
     drafter.draft_seq_lens_buf = torch.zeros(3, dtype=torch.int32)
     drafter.context_starts_buf = torch.zeros(3, dtype=torch.int64)
-    drafter.context_locs_buf = torch.zeros(12, dtype=torch.int32)
+    drafter.context_locs_buf = torch.zeros(12, dtype=torch.int64)
     written = []
     drafter._write_native_cache = lambda *args, **kwargs: written.append(
         (args[2].tolist(), kwargs)
@@ -863,6 +867,12 @@ def _dspark_context_drafter(
         ),
         {"full_attention": _DraftLeaf(query_width)},
     )
+    router.set_cache_pool(
+        make_mha_pool_for_groups(
+            (CacheGroupSpec("full_attention", "full_history", 4, 1, replayable=False),),
+            device="cpu",
+        )
+    )
     router.init_cuda_graph_state(2)
 
     drafter = DSpark.__new__(DSpark)
@@ -878,7 +888,7 @@ def _dspark_context_drafter(
     )
     drafter.draft_seq_lens_buf = torch.zeros(2, dtype=torch.int32)
     drafter.context_starts_buf = torch.zeros(2, dtype=torch.int64)
-    drafter.context_locs_buf = torch.zeros(8, dtype=torch.int32)
+    drafter.context_locs_buf = torch.zeros(8, dtype=torch.int64)
     drafter._tap_rows = torch.empty(positions.numel(), 1)
     # A target whose decode kernels leave the taps to the drafter's sink.
     drafter.target_model = SimpleNamespace(stores_capture_taps=lambda ctx: False)
@@ -1112,3 +1122,21 @@ def test_a_draft_takes_the_decode_monokernels_only_for_a_target_they_serve(
     assert not draft_takes_decode_monokernel(switch, muse, ["DFlashDraftModel"])
     assert not draft_takes_decode_monokernel(switch, muse, ["LlamaForCausalLMEagle3"])
     assert not draft_takes_decode_monokernel(switch, muse, [])
+
+
+@pytest.mark.parametrize("initial_rows", [0, 2])
+def test_draft_capture_does_not_replace_persistent_residual(monkeypatch, initial_rows):
+    model = DFlashDraftModel.__new__(DFlashDraftModel)
+    buffer = torch.full((initial_rows, 8), 3.0) if initial_rows else None
+    model._residual_buffer = buffer
+    # CPU tensors stand in for unavailable device graph capture.
+    monkeypatch.setattr(
+        "tokenspeed.runtime.models.dflash.is_current_stream_capturing",
+        lambda device: True,
+    )
+    residual = model._zeroed_residual(torch.ones(4, 8))
+    assert model._residual_buffer is buffer
+    assert residual.shape == (4, 8)
+    assert not residual.any()
+    if buffer is not None:
+        assert torch.all(buffer == 3)

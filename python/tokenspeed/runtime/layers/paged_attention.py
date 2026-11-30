@@ -48,6 +48,8 @@ from tokenspeed_kernel.ops.attention.prologue import (
     latent_store,
     mla_prologue,
 )
+from tokenspeed_kernel.ops.layernorm import weightless_rmsnorm_gated_sigmoid
+from tokenspeed_kernel.platform import pdl_enabled
 from torch import nn
 
 from tokenspeed.runtime.distributed.comm_ops import (
@@ -58,7 +60,7 @@ from tokenspeed.runtime.execution.breakable_cuda_graph import break_point
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
-from tokenspeed.runtime.layers.attention.dcp.placement import resolve_cache_slots
+from tokenspeed.runtime.layers.attention.dcp.placement import resolve_write_slots
 from tokenspeed.runtime.model_loader.weight_utils import (
     K_CACHE_SCALE_SUFFIXES,
     V_CACHE_SCALE_SUFFIXES,
@@ -92,6 +94,22 @@ class QueryShardGather:
                 f"query shard group of {len(self.group)} ranks does not match a "
                 f"plan over {self.plan.size}"
             )
+
+
+@dataclass(frozen=True)
+class RMSNormOutputGate:
+    """Per-head weightless RMSNorm of an attention output, times sigmoid(gate).
+
+    Frozen, so an eager graph break holds the gate without pinning its memory
+    (see ``breakable_cuda_graph._weak_ref_arg``).
+
+    Attributes:
+        gate: ``[tokens, heads * head_dim]`` output-gate logits.
+        eps: RMSNorm epsilon.
+    """
+
+    gate: torch.Tensor
+    eps: float
 
 
 def hf_sliding_window_to_window_left(sliding_window: int) -> int:
@@ -271,16 +289,30 @@ class PagedAttention(nn.Module):
         k: torch.Tensor | None,
         v: torch.Tensor | None,
         ctx: ForwardContext,
+        rmsnorm_output_gate: RMSNormOutputGate | None = None,
         **kwargs,
     ) -> torch.Tensor:
         """Core attention over prepared inputs, the eager break: the prologue's
         query and, for a forward that is not a decode, its returned key and
         value rows. A model that runs :meth:`prologue` inside its own stream
-        scope calls this afterwards."""
+        scope calls this afterwards.
+
+        ``rmsnorm_output_gate`` returns the gated output instead. A decode
+        whose backend ``gates_decode_output`` applies it where the kernel
+        stores the output, with the same bits; every other forward runs the
+        separate ``weightless_rmsnorm_gated_sigmoid`` after.
+        """
         if k is not None:
             k = k.view(-1, self.tp_k_head_num, self.qk_head_dim)
             v = v.view(-1, self.tp_v_head_num, self.v_head_dim)
-        return ctx.attn_backend.forward(
+        in_kernel = (
+            rmsnorm_output_gate is not None
+            and ctx.forward_mode.is_decode()
+            and ctx.attn_backend.gates_decode_output(self)
+        )
+        if in_kernel:
+            kwargs["rmsnorm_output_gate"] = rmsnorm_output_gate
+        output = ctx.attn_backend.forward(
             q,
             k,
             v,
@@ -291,6 +323,16 @@ class PagedAttention(nn.Module):
             save_kv_cache=False,
             ctx=ctx,
             **kwargs,
+        )
+        if rmsnorm_output_gate is None or in_kernel:
+            return output
+        return weightless_rmsnorm_gated_sigmoid(
+            output.contiguous(),
+            rmsnorm_output_gate.gate,
+            self.tp_q_head_num,
+            self.v_head_dim,
+            rmsnorm_output_gate.eps,
+            pdl_enabled(),
         )
 
     def decode_kv_view(self, ctx: ForwardContext) -> "DecodeKVView | None":
@@ -329,6 +371,30 @@ class PagedAttention(nn.Module):
             cache=self._write_target(q, ctx),
             query_dtype=ctx.attn_backend.query_dtype(self, ctx.forward_mode, q.dtype),
             return_kv=not ctx.forward_mode.is_decode(),
+            solution=None,
+            override=None,
+        )
+
+    def write_kv_at(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        positions: torch.Tensor,
+        slots: torch.Tensor,
+        ctx: ForwardContext,
+    ) -> None:
+        """The prologue's head steps, writing K/V to ``slots`` (0 for a padded row)."""
+        norm, rotary = self._steps(positions)
+        gqa_prologue(
+            q,
+            k,
+            v,
+            norm=norm,
+            rotary=rotary,
+            cache=self._local_target(slots, ctx),
+            query_dtype=ctx.attn_backend.query_dtype(self, ctx.forward_mode, q.dtype),
+            return_kv=False,
             solution=None,
             override=None,
         )
@@ -412,8 +478,9 @@ class PagedAttention(nn.Module):
         self, slots: torch.Tensor, ctx: ForwardContext
     ) -> HeadKVCache | LatentKVCache:
         """The pool's target for ``slots``, local to this rank's shard under KVP."""
-        slots, owned = resolve_cache_slots(
-            slots, ctx.attn_backend.cache_placement(self)
+        placement = ctx.attn_backend.cache_placement(self)
+        slots, owned = resolve_write_slots(
+            slots, placement, ctx.attn_backend.sparse_topk
         )
         target = ctx.token_to_kv_pool.kv_write_target(self.layer_id, slots, owned)
         if (
@@ -697,7 +764,7 @@ def _check_visibility_within_retention(
             f"sink tokens but cache group {spec.group_id!r} retains {spec.sink_tokens}."
         )
     # The scheduler keeps the last `retained - 1` computed tokens ahead of
-    # the next position (GroupGeometry::ExpiredBlocksAt), exactly the HF
+    # the next position (GroupGeometry::ExpiredBlockEndAt), exactly the HF
     # window minus the current token.
     if retained is None or window_left + 1 > retained:
         raise ValueError(

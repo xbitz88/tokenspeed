@@ -85,19 +85,22 @@ _PERSISTENT_WORKSPACE_CACHE_MAXSIZE = 16
 _MULTI_CTA_MAX_ROWS = 32
 # The extra launch (~1.8 us) loses at or below this width; wider logits go multi-CTA.
 _MULTI_CTA_ONEBLOCK_MAX_COLS = 16384
-_MULTI_CTA_WIDE_MIN_ROWS = 9
+# Requests of 8 or more rows take the wide tiles; fewer rows keep the narrow ones.
+_MULTI_CTA_WIDE_MIN_ROWS = 8
 _MULTI_CTA_BLOCK_N = 2048
 _MULTI_CTA_WIDE_BLOCK_N = 4096
 # A CTA takes every n-th run of _MULTI_CTA_GRANULE columns of its row.
 _MULTI_CTA_GRANULE = 64
 _MULTI_CTA_NUM_WARPS = 8
 _MULTI_CTA_NUM_BUCKETS = 4096
-_MULTI_CTA_ARRIVAL_STRIDE = 64
+_MULTI_CTA_ARRIVAL_STRIDE = 32
 # The last CTA gathers these slots over these columns; the rest stream from overflow.
 _MULTI_CTA_GATHER = 4096
 _MULTI_CTA_GATHER_COLS = 65536
 # Threshold prefixes shared by at most this many listed keys rank them in LDS.
 _MULTI_CTA_TIE_CAP = 64
+# The last CTA loads the first listed keys of up to this many tiles in one round trip.
+_MULTI_CTA_SPREAD_TILES = 64
 # BF16 prefill query rows per program, by head count; 64 KiB LDS fits two per CU.
 _BF16_PREFILL_ROWS = {32: 8, 64: 4}
 _BF16_PREFILL_BLOCK_N = 64
@@ -113,6 +116,9 @@ _BF16_DECODE_NUM_WARPS = 4
 # FP8-query scorers: small chunks even the last wave; 4 waves/SIMD suit 32 heads only.
 _FP8_ROWS_PREFILL_TILES = {32: (128, 2048)}
 _FP8_ROWS_DECODE_NUM_STAGES = 2
+# Slots and stages a decode program takes per pass over a balanced run.
+_FP8_ROWS_DECODE_RUN_CHUNK_N = 512
+_FP8_ROWS_DECODE_RUN_NUM_STAGES = 3
 _FP8_ROWS_DECODE_WAVES_PER_EU = 4
 _FP8_ROWS_DECODE_PROGRAMS_PER_CU = 16
 
@@ -130,6 +136,7 @@ __all__ = [
     "gluon_dsa_kpool_prefill_logits_gfx950",
     "gluon_dsa_kpool_prefill_plan_logits_gfx950",
     "gluon_dsa_logical_topk_gfx950",
+    "gluon_dsa_row_bounded_logical_topk_gfx950",
     "launch_gluon_dsa_prefill_topk_bf16_gfx950",
     "launch_gluon_dsa_prefill_topk_fp8_gfx950",
     "launch_gluon_dsa_prefill_topk_fp8_rows_gfx950",
@@ -1036,8 +1043,11 @@ def _emit_multi_cta_listed(
     equal_ranks = equal_start + (ranks >> 16)
     if TIES:
         gl.amd.cdna4.buffer_store(slots, row_out, below_start + below_ranks, mask=below)
-        shared_tie_keys.atomic_scatter_xchg(keys, equal_ranks, axis=0, mask=equal)
-        shared_tie_slots.atomic_scatter_xchg(slots, equal_ranks, axis=0, mask=equal)
+        # Lanes holding no tie store to the spare slot past the ties.
+        spare: gl.constexpr = shared_tie_keys.shape[0] // 2
+        tie_slots = gl.where(equal, equal_ranks, spare)
+        shared_tie_keys.scatter(keys, tie_slots, axis=0)
+        shared_tie_slots.scatter(slots, tie_slots, axis=0)
     else:
         gl.amd.cdna4.buffer_store(
             slots,
@@ -1105,6 +1115,7 @@ def _load_listed_group(
     gather_layout: gl.constexpr,
     TILE_GROUP: gl.constexpr,
     CHUNK: gl.constexpr,
+    SLOTS: gl.constexpr = True,
 ):
     # Each tile pads to CHUNK slots; adjacent 4-key lane vectors read whole cache lines.
     flat = gl.arange(0, TILE_GROUP * CHUNK, layout=gather_layout)
@@ -1117,11 +1128,153 @@ def _load_listed_group(
     offsets = gl.max_contiguous(gl.multiple_of(tiles * CHUNK + positions, 4), 4)
     keys = gl.amd.cdna4.buffer_load(
         ptr=row_keys, offsets=offsets, mask=in_row, other=0, cache=".cv"
-    ).to(gl.uint32, bitcast=True)
+    )
+    slots = keys
+    if SLOTS:
+        slots = gl.amd.cdna4.buffer_load(
+            ptr=row_slots, offsets=offsets, mask=in_row, other=0, cache=".cv"
+        )
+    return keys.to(gl.uint32, bitcast=True), slots, positions < counts
+
+
+@gluon.jit
+def _compact_listed_ends(row_counts, num_tiles, shared_ends, TILES_LOG2: gl.constexpr):
+    # Tile t's listed keys take compact slots [ends[t - 1], ends[t]); returns their
+    # total and the most any tile listed.
+    TILES: gl.constexpr = 1 << TILES_LOG2
+    W: gl.constexpr = gl.num_warps()
+    tiles = gl.arange(0, TILES, layout=_vector_layout(W, TILES // (64 * W)))
+    counts = gl.amd.cdna4.buffer_load(
+        ptr=row_counts, offsets=tiles, mask=tiles < num_tiles, other=0, cache=".cv"
+    )
+    starts, total = _block_exclusive_ranks(counts, TILES // (64 * W))
+    shared_ends.store(starts + counts)
+    gl.barrier()
+    return total, gl.max(counts, axis=0)
+
+
+@gluon.jit
+def _load_spread_listed(
+    row_counts,
+    row_keys,
+    row_slots,
+    num_tiles,
+    gather_layout: gl.constexpr,
+    CHUNK: gl.constexpr,
+    SIZE: gl.constexpr,
+    SPREAD_TILES: gl.constexpr,
+):
+    # The first SIZE // SPREAD_TILES listed keys of each tile, with their tile and rank;
+    # no load waits on the tile counts.
+    RANKS: gl.constexpr = SIZE // SPREAD_TILES
+    flat = gl.arange(0, SIZE, layout=gather_layout)
+    tiles = flat // RANKS
+    ranks = flat % RANKS
+    in_row = gl.max_constancy(tiles < num_tiles, 4)
+    counts = gl.amd.cdna4.buffer_load(
+        ptr=row_counts, offsets=tiles, mask=in_row, other=0, cache=".cv"
+    )
+    offsets = gl.max_contiguous(gl.multiple_of(tiles * CHUNK + ranks, 4), 4)
+    keys = gl.amd.cdna4.buffer_load(
+        ptr=row_keys, offsets=offsets, mask=in_row, other=0, cache=".cv"
+    )
     slots = gl.amd.cdna4.buffer_load(
         ptr=row_slots, offsets=offsets, mask=in_row, other=0, cache=".cv"
     )
-    return keys, slots, positions < counts
+    return keys, slots, tiles, ranks, ranks < counts
+
+
+@gluon.jit
+def _compact_spread_listed(
+    keys,
+    slots,
+    tiles,
+    ranks,
+    spread,
+    shared_ends,
+    shared_scratch,
+    tile_total,
+    gather_layout: gl.constexpr,
+    SIZE: gl.constexpr,
+):
+    # Moves spread-loaded keys to their compact slots (tile order) through LDS.
+    starts = gl.where(
+        tiles > 0, shared_ends.gather(gl.maximum(tiles - 1, 0), axis=0), 0
+    )
+    compact = starts + ranks
+    shared_keys = shared_scratch.slice(0, SIZE)
+    shared_slots = shared_scratch.slice(SIZE, SIZE)
+    # Other lanes write the last slot: it holds a key only when every slot does.
+    compact = gl.where(spread, compact, SIZE - 1)
+    shared_keys.scatter(keys.to(gl.int32, bitcast=True), compact, axis=0)
+    shared_slots.scatter(slots, compact, axis=0)
+    gl.barrier()
+    gathered_keys = shared_keys.load(gather_layout).to(gl.uint32, bitcast=True)
+    gathered_slots = shared_slots.load(gather_layout)
+    gl.barrier()
+    return (
+        gathered_keys,
+        gathered_slots,
+        gl.arange(0, SIZE, layout=gather_layout) < tile_total,
+    )
+
+
+@gluon.jit
+def _load_compact_listed(
+    tile_total,
+    overflow_count,
+    row_keys,
+    row_slots,
+    row_overflow_keys,
+    row_overflow_slots,
+    shared_ends,
+    gather_layout: gl.constexpr,
+    TILES_LOG2: gl.constexpr,
+    CHUNK: gl.constexpr,
+    SIZE: gl.constexpr,
+):
+    # Tile-listed keys in tile order, then the overflow, packed into SIZE register slots.
+    TILES: gl.constexpr = 1 << TILES_LOG2
+    flat = gl.arange(0, SIZE, layout=gather_layout)
+    # A slot's tile is the number of tiles ending at or before it.
+    tile = gl.zeros_like(flat)
+    for level in gl.static_range(TILES_LOG2):
+        probe = tile + (TILES >> (level + 1))
+        tile = gl.where(shared_ends.gather(probe - 1, axis=0) <= flat, probe, tile)
+    tile_start = gl.where(
+        tile > 0, shared_ends.gather(gl.maximum(tile - 1, 0), axis=0), 0
+    )
+    tile_offsets = tile * CHUNK + flat - tile_start
+    in_tiles = flat < tile_total
+    overflow_offsets = flat - tile_total
+    in_overflow = (flat >= tile_total) & (overflow_offsets < overflow_count)
+    keys = gl.where(
+        in_tiles,
+        gl.amd.cdna4.buffer_load(
+            ptr=row_keys, offsets=tile_offsets, mask=in_tiles, other=0, cache=".cv"
+        ),
+        gl.amd.cdna4.buffer_load(
+            ptr=row_overflow_keys,
+            offsets=overflow_offsets,
+            mask=in_overflow,
+            other=0,
+            cache=".cv",
+        ),
+    ).to(gl.uint32, bitcast=True)
+    slots = gl.where(
+        in_tiles,
+        gl.amd.cdna4.buffer_load(
+            ptr=row_slots, offsets=tile_offsets, mask=in_tiles, other=0, cache=".cv"
+        ),
+        gl.amd.cdna4.buffer_load(
+            ptr=row_overflow_slots,
+            offsets=overflow_offsets,
+            mask=in_overflow,
+            other=0,
+            cache=".cv",
+        ),
+    )
+    return keys, slots, in_tiles | in_overflow
 
 
 @gluon.jit
@@ -1132,6 +1285,7 @@ def _load_listed_overflow(
     overflow_count,
     gather_layout: gl.constexpr,
     SIZE: gl.constexpr,
+    SLOTS: gl.constexpr,
 ):
     offsets = gl.max_contiguous(
         gl.multiple_of(start + gl.arange(0, SIZE, layout=gather_layout), 4), 4
@@ -1139,11 +1293,13 @@ def _load_listed_overflow(
     listed = offsets < overflow_count
     keys = gl.amd.cdna4.buffer_load(
         ptr=row_overflow_keys, offsets=offsets, mask=listed, other=0, cache=".cv"
-    ).to(gl.uint32, bitcast=True)
-    slots = gl.amd.cdna4.buffer_load(
-        ptr=row_overflow_slots, offsets=offsets, mask=listed, other=0, cache=".cv"
     )
-    return keys, slots, listed
+    slots = keys
+    if SLOTS:
+        slots = gl.amd.cdna4.buffer_load(
+            ptr=row_overflow_slots, offsets=offsets, mask=listed, other=0, cache=".cv"
+        )
+    return keys.to(gl.uint32, bitcast=True), slots, listed
 
 
 @gluon.jit
@@ -1160,6 +1316,7 @@ def _load_spilled_listed(
     gather_layout: gl.constexpr,
     TILE_GROUP: gl.constexpr,
     CHUNK: gl.constexpr,
+    SLOTS: gl.constexpr,
 ):
     # Source i: tile group i + 1 below extra_groups, then overflow chunks, then nothing.
     if source < extra_groups:
@@ -1172,6 +1329,7 @@ def _load_spilled_listed(
             gather_layout,
             TILE_GROUP,
             CHUNK,
+            SLOTS,
         )
     else:
         keys, slots, listed = _load_listed_overflow(
@@ -1181,6 +1339,7 @@ def _load_spilled_listed(
             overflow_count,
             gather_layout,
             TILE_GROUP * CHUNK,
+            SLOTS,
         )
     return keys, slots, listed
 
@@ -1227,6 +1386,7 @@ def _visit_spilled_listed(
             gather_layout,
             TILE_GROUP,
             CHUNK,
+            PHASE >= 2,
         )
         for source in range(sources):
             next_keys, next_slots, next_listed = _load_spilled_listed(
@@ -1242,6 +1402,7 @@ def _visit_spilled_listed(
                 gather_layout,
                 TILE_GROUP,
                 CHUNK,
+                PHASE >= 2,
             )
             below_count, equal_count = _visit_multi_cta_listed(
                 keys,
@@ -1263,6 +1424,54 @@ def _visit_spilled_listed(
             keys = next_keys
             slots = next_slots
             listed = next_listed
+
+
+@gluon.jit
+def _select_tile_digits(row_digits, num_tiles, remaining, NUM_BUCKETS: gl.constexpr):
+    # The remaining-th listed key's next digit from each tile's histogram + run sums:
+    # the run from the summed run sums, then the digit from the summed run.
+    W: gl.constexpr = gl.num_warps()
+    tile_layout: gl.constexpr = gl.BlockedLayout([1, 4], [4, 16], [W, 1], [1, 0])
+    run_layout: gl.constexpr = _wave_bins_layout(W, 1)
+    tiles = gl.arange(0, 64, layout=gl.SliceLayout(1, tile_layout))
+    lanes = gl.arange(0, 64, layout=gl.SliceLayout(0, tile_layout))
+    run_sums = gl.zeros([64], gl.int32, layout=gl.SliceLayout(0, tile_layout))
+    for first in range(0, num_tiles, 64):
+        rows = first + tiles
+        run_sums += gl.sum(
+            gl.load(
+                row_digits
+                + (rows * (NUM_BUCKETS + 64) + NUM_BUCKETS)[:, None]
+                + lanes[None, :],
+                mask=(rows < num_tiles)[:, None],
+                other=0,
+                cache_modifier=".cv",
+            ).to(gl.int32),
+            axis=0,
+        )
+    run, run_greater, _ = _select_bins_in_wave(
+        gl.expand_dims(gl.convert_layout(run_sums, gl.SliceLayout(1, run_layout)), 1),
+        remaining,
+    )
+    digit_sums = gl.zeros([64], gl.int32, layout=gl.SliceLayout(0, tile_layout))
+    for first in range(0, num_tiles, 64):
+        rows = first + tiles
+        digit_sums += gl.sum(
+            gl.load(
+                row_digits
+                + (rows * (NUM_BUCKETS + 64) + run * 64)[:, None]
+                + lanes[None, :],
+                mask=(rows < num_tiles)[:, None],
+                other=0,
+                cache_modifier=".cv",
+            ).to(gl.int32),
+            axis=0,
+        )
+    digit, digit_greater, digit_count = _select_bins_in_wave(
+        gl.expand_dims(gl.convert_layout(digit_sums, gl.SliceLayout(1, run_layout)), 1),
+        remaining - run_greater,
+    )
+    return run * 64 + digit, run_greater + digit_greater, digit_count
 
 
 @gluon.jit
@@ -1314,6 +1523,7 @@ def _dsa_multi_cta_select_kernel(
     histograms,
     arrivals,
     tile_counts,
+    tile_digits,
     candidate_keys,
     candidate_slots,
     overflow_keys,
@@ -1336,6 +1546,8 @@ def _dsa_multi_cta_select_kernel(
     TILE_GROUP: gl.constexpr,
     CHUNK: gl.constexpr,
     TIE_CAP: gl.constexpr,
+    TILES_LOG2: gl.constexpr,
+    SPREAD_TILES: gl.constexpr,
 ):
     # Level 2: CTAs list bucket keys; the last to arrive resolves and re-zeroes the row.
     gl.static_assert(
@@ -1343,6 +1555,9 @@ def _dsa_multi_cta_select_kernel(
         "the rank scans pack two 16-bit counts",
     )
     gl.static_assert(topk < 4096, "an arrival packs the winner count above 12 bits")
+    gl.static_assert(
+        TILE_GROUP * CHUNK == NUM_BUCKETS, "compacted keys fill a histogram"
+    )
     row = gl.program_id(0)
     tile = gl.program_id(1)
     req, candidate_len = _multi_cta_decode_row(row, row_ends, q_len_per_req)
@@ -1409,11 +1624,12 @@ def _dsa_multi_cta_select_kernel(
     run, run_greater, _ = _select_bins_in_wave(
         gl.load(row_histogram + NUM_BUCKETS + runs), topk
     )
-    bucket, greater, _ = _select_bins_in_wave(
+    bucket, greater, listed_total = _select_bins_in_wave(
         gl.load(row_histogram + run * 64 + runs), topk - run_greater
     )
     bucket += run * 64
     greater += run_greater
+    SIZE: gl.constexpr = TILE_GROUP * CHUNK
     high = keys >> 20
     winner = valid & (high < bucket.to(gl.uint32))
     listed = valid & (high == bucket.to(gl.uint32))
@@ -1437,8 +1653,11 @@ def _dsa_multi_cta_select_kernel(
     if listed_count > CHUNK:
         overflow_start = (
             gl.atomic_add(
-                row_overflow_cursor, listed_count - CHUNK, sem="relaxed", scope="gpu"
-            )
+                row_overflow_cursor,
+                (listed_count - CHUNK).to(gl.int64),
+                sem="relaxed",
+                scope="gpu",
+            ).to(gl.int32)
             - CHUNK
         )
         spilled = listed & (listed_ranks >= CHUNK)
@@ -1457,79 +1676,181 @@ def _dsa_multi_cta_select_kernel(
             cache=".wt",
         )
     gl.store(row_counts + tile, gl.minimum(listed_count, CHUNK), cache_modifier=".wt")
+    row_digits = tile_digits + row.to(gl.int64) * gl.num_programs(1) * (
+        NUM_BUCKETS + 64
+    )
+    if listed_total > SIZE:
+        # The row's listed keys stream past the last CTA's registers: each tile
+        # writes its next-digit histogram + run sums for the last CTA to sum.
+        shared_digits = gl.allocate_shared_memory(
+            gl.int32, [NUM_BUCKETS], _flat_shared_layout(NUM_BUCKETS)
+        )
+        shared_digits.store(gl.zeros([NUM_BUCKETS], gl.int32, layout=histogram_layout))
+        gl.barrier()
+        shared_digits.atomic_scatter_add(
+            gl.full([BLOCK_N], 1, gl.int32, layout=value_layout),
+            ((keys >> 8) & 0xFFF).to(gl.int32),
+            axis=0,
+            mask=listed,
+        )
+        gl.barrier()
+        digit_counts = shared_digits.load(histogram_layout)
+        tile_histogram = row_digits + tile * (NUM_BUCKETS + 64)
+        gl.store(
+            tile_histogram + gl.arange(0, NUM_BUCKETS, layout=histogram_layout),
+            digit_counts.to(gl.int16),
+            cache_modifier=".wt",
+        )
+        sum_layout: gl.constexpr = gl.BlockedLayout([1, 16], [16, 4], [W, 1], [1, 0])
+        digit_runs = gl.sum(
+            gl.convert_layout(digit_counts.reshape([64, 64]), sum_layout), axis=1
+        )
+        gl.store(
+            tile_histogram
+            + NUM_BUCKETS
+            + gl.arange(0, 64, layout=gl.SliceLayout(1, sum_layout)),
+            digit_runs.to(gl.int16),
+            cache_modifier=".wt",
+        )
     # Write-through stores: arrival needs no writeback, only every wave's stores done.
     wait_vmem()
     gl.barrier()
+    # The arrival also sums the overflow above 32 bits, so the last CTA reads no cursor.
+    spilled_keys = gl.maximum(listed_count - CHUNK, 0)
     arrived = gl.atomic_add(
-        row_arrival, 1 + ((totals & 0xFFFF) << 12), sem="relaxed", scope="gpu"
+        row_arrival,
+        (1 + ((totals & 0xFFFF) << 12)).to(gl.int64)
+        + (spilled_keys.to(gl.int64) << 32),
+        sem="relaxed",
+        scope="gpu",
     )
     gl.amd.cdna4.buffer_store(
-        slots, row_out, (arrived >> 12) + (ranks & 0xFFFF), mask=winner
+        slots,
+        row_out,
+        ((arrived >> 12) & 0xFFFFF).to(gl.int32) + (ranks & 0xFFFF),
+        mask=winner,
     )
-    if (arrived & 0xFFF) != num_tiles - 1:
+    if (arrived & 0xFFF).to(gl.int32) != num_tiles - 1:
         return
 
     # Others have read the histogram and arrived; listed keys load past the caches.
-    gl.atomic_xchg(row_arrival, 0, sem="relaxed", scope="gpu")
-    overflow_count = gl.atomic_xchg(row_overflow_cursor, 0, sem="relaxed", scope="gpu")
+    overflow_count = ((arrived >> 32) + spilled_keys).to(gl.int32)
+    gather_layout: gl.constexpr = gl.BlockedLayout([4], [64], [W], [0])
+    # Spread loads go out before the tile counts arrive; unused unless every tile fits.
+    spread_tiles_ok = (
+        (num_tiles > TILE_GROUP) & (num_tiles <= SPREAD_TILES) & (listed_total <= SIZE)
+    )
+    spread_keys, spread_slots, spread_tiles, spread_ranks, spread_listed = (
+        _load_spread_listed(
+            row_counts,
+            row_keys,
+            row_slots,
+            gl.where(spread_tiles_ok, num_tiles, 0),
+            gather_layout,
+            CHUNK,
+            SIZE,
+            SPREAD_TILES,
+        )
+    )
+    gl.store(row_arrival, 0)
+    gl.store(row_overflow_cursor, 0)
     bucket_offsets = gl.arange(0, NUM_BUCKETS, layout=histogram_layout)
     gl.store(row_histogram + bucket_offsets, gl.zeros_like(bucket_offsets))
     gl.store(row_histogram + NUM_BUCKETS + runs, gl.zeros_like(runs))
     shared_histogram = gl.allocate_shared_memory(
         gl.int32, [2 * NUM_BUCKETS], _flat_shared_layout(2 * NUM_BUCKETS)
     )
+    # Twice TIE_CAP: the emits park other lanes' tie stores past the ties.
     shared_tie_keys = gl.allocate_shared_memory(
-        gl.uint32, [TIE_CAP], _flat_shared_layout(TIE_CAP)
+        gl.uint32, [2 * TIE_CAP], _flat_shared_layout(2 * TIE_CAP)
     )
     shared_tie_slots = gl.allocate_shared_memory(
-        gl.int32, [TIE_CAP], _flat_shared_layout(TIE_CAP)
+        gl.int32, [2 * TIE_CAP], _flat_shared_layout(2 * TIE_CAP)
     )
     shared_histogram.slice(0, NUM_BUCKETS).store(
         gl.zeros([NUM_BUCKETS], gl.int32, layout=histogram_layout)
     )
-    gather_layout: gl.constexpr = gl.BlockedLayout([4], [64], [W], [0])
     remaining = topk - greater
-    # The first tile group's keys stay in registers; the rest stream once per level.
-    gathered_keys, gathered_slots, gathered = _load_listed_group(
-        row_counts, row_keys, row_slots, 0, num_tiles, gather_layout, TILE_GROUP, CHUNK
+    shared_ends = gl.allocate_shared_memory(
+        gl.int32, [1 << TILES_LOG2], _flat_shared_layout(1 << TILES_LOG2)
     )
     spilled = (num_tiles > TILE_GROUP) | (overflow_count > 0)
+    tile_total = num_tiles * 0
+    most_listed = num_tiles * 0
+    if spilled:
+        tile_total, most_listed = _compact_listed_ends(
+            row_counts, num_tiles, shared_ends, TILES_LOG2
+        )
+    visit_tiles = num_tiles
+    visit_overflow = overflow_count
+    if spilled & (tile_total + overflow_count <= SIZE):
+        # A long row's few listed keys pack into registers instead of streaming per level.
+        if spread_tiles_ok & (most_listed <= SIZE // SPREAD_TILES):
+            gathered_keys, gathered_slots, gathered = _compact_spread_listed(
+                spread_keys,
+                spread_slots,
+                spread_tiles,
+                spread_ranks,
+                spread_listed,
+                shared_ends,
+                shared_histogram,
+                tile_total,
+                gather_layout,
+                SIZE,
+            )
+            shared_histogram.slice(0, NUM_BUCKETS).store(
+                gl.zeros([NUM_BUCKETS], gl.int32, layout=histogram_layout)
+            )
+            gl.barrier()
+        else:
+            gathered_keys, gathered_slots, gathered = _load_compact_listed(
+                tile_total,
+                overflow_count,
+                row_keys,
+                row_slots,
+                row_overflow_keys,
+                row_overflow_slots,
+                shared_ends,
+                gather_layout,
+                TILES_LOG2,
+                CHUNK,
+                SIZE,
+            )
+        visit_tiles = gl.minimum(num_tiles, TILE_GROUP)
+        visit_overflow = overflow_count * 0
+    else:
+        # The first tile group's keys stay in registers; the rest stream once per level.
+        gathered_keys, gathered_slots, gathered = _load_listed_group(
+            row_counts,
+            row_keys,
+            row_slots,
+            0,
+            num_tiles,
+            gather_layout,
+            TILE_GROUP,
+            CHUNK,
+        )
+    spilled = (visit_tiles > TILE_GROUP) | (visit_overflow > 0)
     bucket_prefix = bucket.to(gl.uint32)
-    _count_multi_cta_digits(
-        shared_histogram,
-        gathered_keys,
-        gathered,
-        bucket_prefix,
-        20,
-        8,
-        0xFFF,
-        NUM_BUCKETS,
-    )
-    _visit_spilled_listed(
-        row_counts,
-        row_keys,
-        row_slots,
-        row_overflow_keys,
-        row_overflow_slots,
-        num_tiles,
-        overflow_count,
-        shared_histogram,
-        shared_tie_keys,
-        shared_tie_slots,
-        bucket_prefix,
-        0,
-        0,
-        0,
-        row_out,
-        gather_layout,
-        0,
-        TILE_GROUP,
-        CHUNK,
-        NUM_BUCKETS,
-    )
-    digit, digit_greater, tie_count = _select_shared_digit(
-        shared_histogram, remaining, NUM_BUCKETS
-    )
+    if listed_total > SIZE:
+        digit, digit_greater, tie_count = _select_tile_digits(
+            row_digits, num_tiles, remaining, NUM_BUCKETS
+        )
+    else:
+        # Every listed key is in registers.
+        _count_multi_cta_digits(
+            shared_histogram,
+            gathered_keys,
+            gathered,
+            bucket_prefix,
+            20,
+            8,
+            0xFFF,
+            NUM_BUCKETS,
+        )
+        digit, digit_greater, tie_count = _select_shared_digit(
+            shared_histogram, remaining, NUM_BUCKETS
+        )
     prefix = (bucket_prefix << 12) | digit.to(gl.uint32)
     remaining -= digit_greater
     if tie_count <= TIE_CAP:
@@ -1555,8 +1876,8 @@ def _dsa_multi_cta_select_kernel(
                 row_slots,
                 row_overflow_keys,
                 row_overflow_slots,
-                num_tiles,
-                overflow_count,
+                visit_tiles,
+                visit_overflow,
                 shared_histogram,
                 shared_tie_keys,
                 shared_tie_slots,
@@ -1572,8 +1893,8 @@ def _dsa_multi_cta_select_kernel(
                 NUM_BUCKETS,
             )
         _rank_multi_cta_ties(
-            shared_tie_keys,
-            shared_tie_slots,
+            shared_tie_keys.slice(0, TIE_CAP),
+            shared_tie_slots.slice(0, TIE_CAP),
             tie_count,
             topk - remaining,
             remaining,
@@ -1593,8 +1914,8 @@ def _dsa_multi_cta_select_kernel(
             row_slots,
             row_overflow_keys,
             row_overflow_slots,
-            num_tiles,
-            overflow_count,
+            visit_tiles,
+            visit_overflow,
             shared_histogram,
             shared_tie_keys,
             shared_tie_slots,
@@ -1636,8 +1957,8 @@ def _dsa_multi_cta_select_kernel(
                 row_slots,
                 row_overflow_keys,
                 row_overflow_slots,
-                num_tiles,
-                overflow_count,
+                visit_tiles,
+                visit_overflow,
                 shared_histogram,
                 shared_tie_keys,
                 shared_tie_slots,
@@ -2210,7 +2531,10 @@ def _dsa_oneblock_manual_radix_topk_kernel(
             candidate_end = candidate_end - (q_len_per_req - 1) + q_offset
     else:
         req = row
-        candidate_start = gl.load(row_starts + row).to(gl.int32)
+        if row_starts is None:
+            candidate_start = gl.full([], 0, gl.int32)
+        else:
+            candidate_start = gl.load(row_starts + row).to(gl.int32)
         candidate_end = gl.load(row_ends + row).to(gl.int32)
 
     candidate_len = gl.maximum(candidate_end - candidate_start, 0)
@@ -2241,7 +2565,7 @@ def _dsa_oneblock_manual_radix_topk_kernel(
     shared_histogram.store(slot_zeros)
     shared_output_counters.store(output_counter_zeros)
 
-    row_offset = row * logits_stride
+    row_offset = row.to(gl.int64) * logits_stride
     if ALIGNED_ROWS:
         # Unspecialized logits_stride hides the 16-byte alignment dwordx4 loads need.
         row_offset = gl.multiple_of(row_offset, 4)
@@ -2778,6 +3102,14 @@ def _oneblock_launch_plan(cols: int, *, is_decode: bool) -> _TopKLaunchPlan:
     )
 
 
+# Row-bounded selection plans for its rows' lengths, not the buffer's width:
+# a KVP owned row holds a small fraction of a wide buffer's columns, so it
+# takes the short-row tiles rather than the wide ones with the compact final pass.
+_ROW_BOUNDED_ONEBLOCK_PLAN = _oneblock_launch_plan(
+    _ONEBLOCK_RADIX_MAX_COLS, is_decode=False
+)
+
+
 def _residency_safe_homogeneous_groups(
     rows: int,
     cols: int,
@@ -2908,7 +3240,7 @@ def _allocate_multi_cta_topk_workspace(
             (row_bucket, _MULTI_CTA_NUM_BUCKETS + 64), dtype=torch.int32, device=device
         ),
         torch.zeros(
-            (row_bucket, _MULTI_CTA_ARRIVAL_STRIDE), dtype=torch.int32, device=device
+            (row_bucket, _MULTI_CTA_ARRIVAL_STRIDE), dtype=torch.int64, device=device
         ),
     )
 
@@ -3046,6 +3378,12 @@ def _dsa_multi_cta_topk(
     )
     overflow_slots = torch.empty_like(overflow_keys)
     tile_counts = torch.empty((rows, tiles), dtype=torch.int32, device=logits.device)
+    # A tile counts at most BLOCK_N keys, so 16 bits hold any of its digit counts.
+    tile_digits = torch.empty(
+        (rows, tiles, _MULTI_CTA_NUM_BUCKETS + 64),
+        dtype=torch.int16,
+        device=logits.device,
+    )
     grid = (rows, tiles)
     _dsa_multi_cta_histogram_kernel[grid](
         logits,
@@ -3067,6 +3405,7 @@ def _dsa_multi_cta_topk(
         histograms,
         arrivals,
         tile_counts,
+        tile_digits,
         candidate_keys,
         candidate_slots,
         overflow_keys,
@@ -3089,6 +3428,9 @@ def _dsa_multi_cta_topk(
         TILE_GROUP=tile_group,
         CHUNK=chunk,
         TIE_CAP=_MULTI_CTA_TIE_CAP,
+        # The tile-count scan gives every lane of the block at least one tile.
+        TILES_LOG2=max(tiles - 1, 64 * _MULTI_CTA_NUM_WARPS - 1).bit_length(),
+        SPREAD_TILES=_MULTI_CTA_SPREAD_TILES,
         num_warps=_MULTI_CTA_NUM_WARPS,
         **extern_compile_options(),
     )
@@ -3282,6 +3624,90 @@ def gluon_dsa_logical_topk_gfx950(
         Logical column indices padded with ``-1`` and valid counts per row.
     """
     topk = int(topk)
+    out, lens_out = _check_logical_topk_args(
+        logits, row_starts, row_ends, topk=topk, out=out, lens_out=lens_out
+    )
+    if logits.shape[0] == 0:
+        return out, lens_out
+    return _dsa_topk_indices(
+        logits,
+        row_starts,
+        row_ends,
+        topk=topk,
+        out=out,
+        lens_out=lens_out,
+    )
+
+
+def gluon_dsa_row_bounded_logical_topk_gfx950(
+    logits: torch.Tensor,
+    row_starts: torch.Tensor | None,
+    row_ends: torch.Tensor,
+    *,
+    topk: int,
+    out: torch.Tensor | None = None,
+    lens_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """:func:`gluon_dsa_logical_topk_gfx950` for rows whose ranges are far
+    narrower than ``logits``, such as KVP ranks' owned candidates in a
+    max-model-len-wide buffer.
+
+    One workgroup selects each row over its own range, so the cost follows
+    the rows' lengths, not the buffer's width; the width-planned kernels
+    scan the whole width. For very long rows the persistent kernel's split
+    rows are faster.
+
+    Args and returns as :func:`gluon_dsa_logical_topk_gfx950`, except that
+    ``row_starts`` may be None: every row then starts at column 0, without
+    a launch filling zeros to say so.
+    """
+    topk = int(topk)
+    out, lens_out = _check_logical_topk_args(
+        logits,
+        row_ends if row_starts is None else row_starts,
+        row_ends,
+        topk=topk,
+        out=out,
+        lens_out=lens_out,
+    )
+    rows, cols = logits.shape
+    if rows == 0:
+        return out, lens_out
+    if cols <= topk:
+        return _dsa_topk_indices(
+            logits,
+            torch.zeros_like(row_ends) if row_starts is None else row_starts,
+            row_ends,
+            topk=topk,
+            out=out,
+            lens_out=lens_out,
+        )
+    return _dsa_oneblock_topk_indices(
+        logits,
+        # No block table outside decode; any int32 pointer stands in.
+        row_ends,
+        row_starts,
+        row_ends,
+        block_table_cols=0,
+        page_size=1,
+        topk=topk,
+        q_len_per_req=1,
+        is_decode=False,
+        plan=_ROW_BOUNDED_ONEBLOCK_PLAN,
+        out=out,
+        lens_out=lens_out,
+    )
+
+
+def _check_logical_topk_args(
+    logits: torch.Tensor,
+    row_starts: torch.Tensor,
+    row_ends: torch.Tensor,
+    *,
+    topk: int,
+    out: torch.Tensor | None,
+    lens_out: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     _check_topk_contract(topk)
     if logits.dim() != 2:
         raise ValueError(f"logits must be 2-D, got shape={tuple(logits.shape)}")
@@ -3337,17 +3763,7 @@ def gluon_dsa_logical_topk_gfx950(
             raise ValueError("lens_out must be on the same device as logits")
         if not lens_out.is_contiguous():
             raise ValueError("lens_out must be contiguous")
-
-    if rows == 0:
-        return out, lens_out
-    return _dsa_topk_indices(
-        logits,
-        row_starts,
-        row_ends,
-        topk=topk,
-        out=out,
-        lens_out=lens_out,
-    )
+    return out, lens_out
 
 
 def gluon_dsa_kpool_prefill_logits_gfx950(
@@ -3778,9 +4194,9 @@ def launch_gluon_dsa_decode_topk_fp8_gfx950(
     topk = int(topk)
     q_len_per_req = int(q_len_per_req)
     _check_topk_contract(topk)
-    if q_len_per_req not in (1, 2, 3, 4, 5, 6):
+    if not 1 <= q_len_per_req <= 8:
         raise ValueError(
-            f"DSA Gluon top-k supports q_len_per_req=1..6, got {q_len_per_req}"
+            f"DSA Gluon top-k supports q_len_per_req=1..8, got {q_len_per_req}"
         )
     if index_k_cache is None:
         raise RuntimeError("Gluon DSA paged top-k requires an FP8 index_k_cache")
@@ -3985,37 +4401,17 @@ def launch_gluon_dsa_prefill_topk_fp8_gfx950(
     return out, lens_out
 
 
-def _check_standard_scorer_inputs(
-    q: torch.Tensor,
-    q_scales: torch.Tensor | None,
-    weights: torch.Tensor,
-    index_k_cache: torch.Tensor,
-    page_size: int,
-) -> tuple[int, int, bool]:
-    if q.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
-        raise TypeError(
-            f"standard-cache DSA scorer expects BF16 or FP8 q, got {q.dtype}"
-        )
-    if weights.dtype not in (torch.bfloat16, torch.float32):
-        raise TypeError(f"DSA weights must be BF16 or FP32, got {weights.dtype}")
-    if q.dim() != 3 or q.shape[1] not in (32, 64) or q.shape[2] != 128:
-        raise ValueError(
-            "standard-cache DSA scorer requires q=[tokens, 32|64, 128], got "
-            f"{tuple(q.shape)}"
-        )
-    if weights.shape != q.shape[:2]:
-        raise ValueError(
-            f"weights must have shape {tuple(q.shape[:2])}, got {tuple(weights.shape)}"
-        )
-    if q.stride(-1) != 1 or weights.stride(-1) != 1:
-        raise ValueError("q and weights must have contiguous innermost dimensions")
+def _scaled_plane_page_stride(
+    index_k_cache: torch.Tensor, page_size: int, row_bytes: int
+) -> int:
+    """Validate a packed or page-planar index-K plane of ``row_bytes`` rows;
+    return its page stride in bytes."""
     if page_size != 64:
         raise ValueError(
             f"standard-cache DSA scorer requires page_size=64, got {page_size}"
         )
     if index_k_cache.dtype != torch.uint8:
         raise TypeError("index_k_cache must be a uint8 tensor")
-    row_bytes = 128 + 4
     if index_k_cache.dim() != 2:
         raise ValueError(
             "index_k_cache must be a packed slot matrix or page-planar matrix, "
@@ -4042,6 +4438,35 @@ def _check_standard_scorer_inputs(
         )
     if index_k_cache.storage_offset() % 4 or page_stride_bytes % 4:
         raise ValueError("index_k_cache page storage must be float32 aligned")
+    return page_stride_bytes
+
+
+def _check_standard_scorer_inputs(
+    q: torch.Tensor,
+    q_scales: torch.Tensor | None,
+    weights: torch.Tensor,
+    index_k_cache: torch.Tensor,
+    page_size: int,
+    row_bytes: int = 128 + 4,
+) -> tuple[int, int, bool]:
+    if q.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
+        raise TypeError(
+            f"standard-cache DSA scorer expects BF16 or FP8 q, got {q.dtype}"
+        )
+    if weights.dtype not in (torch.bfloat16, torch.float32):
+        raise TypeError(f"DSA weights must be BF16 or FP32, got {weights.dtype}")
+    if q.dim() != 3 or q.shape[1] not in (32, 64) or q.shape[2] != 128:
+        raise ValueError(
+            "standard-cache DSA scorer requires q=[tokens, 32|64, 128], got "
+            f"{tuple(q.shape)}"
+        )
+    if weights.shape != q.shape[:2]:
+        raise ValueError(
+            f"weights must have shape {tuple(q.shape[:2])}, got {tuple(weights.shape)}"
+        )
+    if q.stride(-1) != 1 or weights.stride(-1) != 1:
+        raise ValueError("q and weights must have contiguous innermost dimensions")
+    page_stride_bytes = _scaled_plane_page_stride(index_k_cache, page_size, row_bytes)
     if weights.device != q.device or index_k_cache.device != q.device:
         raise ValueError("q, weights, and index_k_cache must be on the same device")
     q_is_fp8 = q.dtype == torch.float8_e4m3fn
@@ -4174,8 +4599,8 @@ def launch_gluon_dsa_decode_topk_standard_gfx950(
     topk = int(topk)
     q_len_per_req = int(q_len_per_req)
     _check_topk_contract(topk)
-    if q_len_per_req not in (1, 2, 3, 4, 5, 6):
-        raise ValueError(f"q_len_per_req must be in 1..6, got {q_len_per_req}")
+    if not 1 <= q_len_per_req <= 8:
+        raise ValueError(f"q_len_per_req must be in 1..8, got {q_len_per_req}")
     if index_k_cache is None:
         raise RuntimeError("standard-cache DSA scorer requires index_k_cache")
     _, page_stride_bytes, q_is_fp8 = _check_standard_scorer_inputs(
@@ -4390,7 +4815,7 @@ def launch_gluon_dsa_decode_topk_bf16_gfx950(
         page_size: Rows per page; 64.
         topk: Slots to select; 512, 1024, or 2048.
         softmax_scale: Positive scale applied to every score.
-        q_len_per_req: Query rows per request, 1..6.
+        q_len_per_req: Query rows per request, 1..8.
         index_k_cache: Contiguous bf16 ``[slots, 128]`` plane.
         q_scales: Must be ``None``; BF16 queries carry no scales.
         seq_lens_2d: Unused; per-row bounds derive from ``seq_lens``.
@@ -4406,8 +4831,8 @@ def launch_gluon_dsa_decode_topk_bf16_gfx950(
     topk = int(topk)
     q_len_per_req = int(q_len_per_req)
     _check_topk_contract(topk)
-    if q_len_per_req not in (1, 2, 3, 4, 5, 6):
-        raise ValueError(f"q_len_per_req must be in 1..6, got {q_len_per_req}")
+    if not 1 <= q_len_per_req <= 8:
+        raise ValueError(f"q_len_per_req must be in 1..8, got {q_len_per_req}")
     if index_k_cache is None:
         raise RuntimeError("bf16 index-K scorer requires index_k_cache")
     _check_bf16_scorer_inputs(q, q_scales, weights, index_k_cache, int(page_size))
@@ -4595,18 +5020,85 @@ def launch_gluon_dsa_prefill_topk_bf16_gfx950(
     return out, lens_out
 
 
+# Bytes of one 128-element index-K row of each scaled page format.
+_SCALED_INDEX_K_ROW_BYTES = {"fp8_scaled": 128 + 4, "mxfp4": 64 + 4}
+
+
 def _check_fp8_rows_scorer_inputs(
     q: torch.Tensor,
     q_scales: torch.Tensor | None,
     weights: torch.Tensor,
     index_k_cache: torch.Tensor,
     page_size: int,
+    index_k_format: str = "fp8_scaled",
 ) -> int:
-    """Validate queries against fp8_scaled pages; return the page stride."""
-    _, page_stride_bytes, _ = _check_standard_scorer_inputs(
-        q, q_scales, weights, index_k_cache, page_size
-    )
-    return page_stride_bytes
+    """Validate queries against fp8_scaled or mxfp4 pages; return the page
+    stride. fp8_scaled pages take BF16 or E4M3 queries; mxfp4 pages take
+    only mxfp4 queries: uint8 ``[tokens, heads, 64]`` E2M1 codes and int32
+    ``[tokens, heads]`` words of four UE8M0 scales."""
+    if index_k_format not in _SCALED_INDEX_K_ROW_BYTES:
+        raise ValueError(f"no multi-row scorer for index_k_format={index_k_format!r}")
+    row_bytes = _SCALED_INDEX_K_ROW_BYTES[index_k_format]
+    if (index_k_format == "mxfp4") != (q.dtype == torch.uint8):
+        raise TypeError(
+            "mxfp4 index keys score mxfp4 (uint8) queries, and only them, "
+            f"got {q.dtype} queries for {index_k_format!r} keys"
+        )
+    if index_k_format != "mxfp4":
+        _, page_stride_bytes, _ = _check_standard_scorer_inputs(
+            q, q_scales, weights, index_k_cache, page_size, row_bytes
+        )
+        return page_stride_bytes
+    if weights.dtype not in (torch.bfloat16, torch.float32):
+        raise TypeError(f"DSA weights must be BF16 or FP32, got {weights.dtype}")
+    if q.dim() != 3 or q.shape[1] not in (32, 64) or q.shape[2] != 64:
+        raise ValueError(
+            "mxfp4 index queries must be uint8 [tokens, 32|64, 64], got "
+            f"{tuple(q.shape)}"
+        )
+    if weights.shape != q.shape[:2]:
+        raise ValueError(
+            f"weights must have shape {tuple(q.shape[:2])}, got {tuple(weights.shape)}"
+        )
+    if q.stride(-1) != 1 or weights.stride(-1) != 1:
+        raise ValueError("q and weights must have contiguous innermost dimensions")
+    if (
+        q_scales is None
+        or q_scales.dtype != torch.int32
+        or q_scales.shape != q.shape[:2]
+        or q_scales.stride(-1) != 1
+    ):
+        raise ValueError(
+            "mxfp4 queries need int32 [tokens, heads] UE8M0 scale words with a "
+            "contiguous head axis"
+        )
+    if any(t.device != q.device for t in (q_scales, weights, index_k_cache)):
+        raise ValueError("q, q_scales, weights and index_k_cache must share a device")
+    return _scaled_plane_page_stride(index_k_cache, page_size, row_bytes)
+
+
+# The multi-row scorers' Q_FORMAT of each index-query dtype.
+_ROWS_Q_FORMATS = {
+    torch.bfloat16: "bf16",
+    torch.float8_e4m3fn: "fp8_e4m3",
+    torch.uint8: "mxfp4",
+}
+
+
+def _rows_head_dim(q: torch.Tensor) -> int:
+    """Elements per query head: an mxfp4 byte packs two."""
+    return 2 * q.shape[2] if q.dtype == torch.uint8 else q.shape[2]
+
+
+def _scaled_index_k_views(
+    index_k_cache: torch.Tensor, index_k_format: str
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The key and scale pointers a multi-row scorer reads a scaled plane by:
+    FP8 keys with fp32 scales, or E2M1 code bytes with each row's UE8M0
+    scales as one int32 word."""
+    if index_k_format == "mxfp4":
+        return index_k_cache, index_k_cache.view(torch.int32)
+    return index_k_cache.view(torch.float8_e4m3fn), index_k_cache.view(torch.float32)
 
 
 def _fp8_rows_buffer_load(index_k_cache: torch.Tensor) -> bool:
@@ -4630,6 +5122,20 @@ def _fp8_rows_decode_splits(
     return min(splits, chunks)
 
 
+def _fp8_rows_decode_shape(
+    rows: int, heads: int, *, q_fp8: bool
+) -> tuple[int, int, int, int]:
+    """Warps over rows and over keys, key block and waves per EU of a
+    decode-row scorer launch with ``rows`` query rows per program."""
+    warps_m = min(rows, _BF16_DECODE_NUM_WARPS)
+    warps_n = _BF16_DECODE_NUM_WARPS // warps_m
+    block_n = max(_BF16_DECODE_BLOCK_N, 32 * warps_n)
+    waves_per_eu = 1 if rows * heads > 256 else 2
+    if q_fp8 and heads == 32 and rows <= 4:
+        waves_per_eu = _FP8_ROWS_DECODE_WAVES_PER_EU
+    return warps_m, warps_n, block_n, waves_per_eu
+
+
 def launch_gluon_dsa_decode_topk_fp8_rows_gfx950(
     q: torch.Tensor,
     weights: torch.Tensor,
@@ -4646,6 +5152,7 @@ def launch_gluon_dsa_decode_topk_fp8_rows_gfx950(
     plan: object | None = None,
     out: torch.Tensor | None = None,
     lens_out: torch.Tensor | None = None,
+    index_k_format: str = "fp8_scaled",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Score fp8_scaled paged index keys and return global top-k slots.
 
@@ -4653,18 +5160,20 @@ def launch_gluon_dsa_decode_topk_fp8_rows_gfx950(
     standard fp8_scaled pages (``launch_gluon_dsa_decode_topk_standard_gfx950``
     ``index_k_cache``) with BF16 queries, or E4M3 queries with FP32
     ``q_scales[token, head]`` on the FP8 MFMA: one program covers a request's
-    rows, so each gathered key tile serves all of them.
+    rows, so each gathered key tile serves all of them. ``index_k_format``
+    ``"mxfp4"`` pages take mxfp4 queries (``_check_fp8_rows_scorer_inputs``)
+    on the E2M1 scaled MFMA.
     """
     del plan, seq_lens_2d
     topk = int(topk)
     q_len_per_req = int(q_len_per_req)
     _check_topk_contract(topk)
-    if q_len_per_req not in (1, 2, 3, 4, 5, 6):
-        raise ValueError(f"q_len_per_req must be in 1..6, got {q_len_per_req}")
+    if not 1 <= q_len_per_req <= 8:
+        raise ValueError(f"q_len_per_req must be in 1..8, got {q_len_per_req}")
     if index_k_cache is None:
         raise RuntimeError("fp8_scaled multi-row scorer requires index_k_cache")
     page_stride_bytes = _check_fp8_rows_scorer_inputs(
-        q, q_scales, weights, index_k_cache, int(page_size)
+        q, q_scales, weights, index_k_cache, int(page_size), index_k_format
     )
     _check_standard_decode_metadata(q, seq_lens, block_table, q_len_per_req)
     if out is None:
@@ -4683,15 +5192,12 @@ def launch_gluon_dsa_decode_topk_fp8_rows_gfx950(
         (q.shape[0], max_candidates), dtype=torch.float32, device=q.device
     )
     rows = _next_power_of_two(q_len_per_req)
-    warps_m = min(rows, _BF16_DECODE_NUM_WARPS)
-    warps_n = _BF16_DECODE_NUM_WARPS // warps_m
-    block_n = max(_BF16_DECODE_BLOCK_N, 32 * warps_n)
-    num_stages = _BF16_DECODE_NUM_STAGES
-    waves_per_eu = 1 if rows * q.shape[1] > 256 else 2
-    if q_scales is not None:
-        num_stages = _FP8_ROWS_DECODE_NUM_STAGES
-        if q.shape[1] == 32 and rows <= 4:
-            waves_per_eu = _FP8_ROWS_DECODE_WAVES_PER_EU
+    warps_m, warps_n, block_n, waves_per_eu = _fp8_rows_decode_shape(
+        rows, q.shape[1], q_fp8=q_scales is not None
+    )
+    num_stages = (
+        _BF16_DECODE_NUM_STAGES if q_scales is None else _FP8_ROWS_DECODE_NUM_STAGES
+    )
     chunks = triton.cdiv(max_candidates, _BF16_DECODE_CHUNK_N)
     grid = (
         seq_lens.numel(),
@@ -4702,8 +5208,7 @@ def launch_gluon_dsa_decode_topk_fp8_rows_gfx950(
     gluon_dsa_decode_topk_fp8_rows_gfx950[grid](
         q,
         q_rows_scales,
-        index_k_cache.view(torch.float8_e4m3fn),
-        index_k_cache.view(torch.float32),
+        *_scaled_index_k_views(index_k_cache, index_k_format),
         weights,
         seq_lens,
         block_table,
@@ -4724,17 +5229,19 @@ def launch_gluon_dsa_decode_topk_fp8_rows_gfx950(
         PAGE_SIZE=int(page_size),
         PAGE_STRIDE_BYTES=page_stride_bytes,
         NUM_HEADS=q.shape[1],
-        HEAD_DIM=q.shape[2],
+        HEAD_DIM=_rows_head_dim(q),
         ROWS=rows,
         BLOCK_N=block_n,
         CHUNK_N=_BF16_DECODE_CHUNK_N,
         WARPS_M=warps_m,
         WARPS_N=warps_n,
         NUM_STAGES=num_stages,
-        Q_FP8=q_scales is not None,
+        Q_FORMAT=_ROWS_Q_FORMATS[q.dtype],
         USE_BUFFER_LOAD=_fp8_rows_buffer_load(index_k_cache),
         USE_BUFFER_STORE=logits.nbytes < 2**31,
         CHUNK_LOOP=grid[1] < chunks,
+        RUN_CHUNK_N=_FP8_ROWS_DECODE_RUN_CHUNK_N if grid[1] < chunks else 0,
+        RUN_NUM_STAGES=_FP8_ROWS_DECODE_RUN_NUM_STAGES,
         num_warps=_BF16_DECODE_NUM_WARPS,
         waves_per_eu=waves_per_eu,
     )
@@ -4768,6 +5275,7 @@ def launch_gluon_dsa_prefill_topk_fp8_rows_gfx950(
     max_logits_bytes: int | None = None,
     out: torch.Tensor | None = None,
     lens_out: torch.Tensor | None = None,
+    index_k_format: str = "fp8_scaled",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Score workspace rows of fp8_scaled pages and return top-k row ids.
 
@@ -4775,7 +5283,8 @@ def launch_gluon_dsa_prefill_topk_fp8_rows_gfx950(
     standard fp8_scaled pages with BF16 queries, or E4M3 queries with FP32
     ``q_scales[token, head]`` on the FP8 MFMA: ``kv_workspace_slots``
     holds plane slots, and a program shares each key tile across its
-    block of query rows.
+    block of query rows. ``index_k_format`` ``"mxfp4"`` pages take mxfp4
+    queries (``_check_fp8_rows_scorer_inputs``) on the E2M1 scaled MFMA.
     """
     del index_k_fp8, index_k_scale
     topk = int(topk)
@@ -4783,7 +5292,7 @@ def launch_gluon_dsa_prefill_topk_fp8_rows_gfx950(
     if index_k_cache is None or page_size is None:
         raise RuntimeError("fp8_scaled multi-row scorer requires cache and page_size")
     page_stride_bytes = _check_fp8_rows_scorer_inputs(
-        q, q_scales, weights, index_k_cache, int(page_size)
+        q, q_scales, weights, index_k_cache, int(page_size), index_k_format
     )
     _check_standard_prefill_metadata(q, kv_workspace_slots, row_starts, row_ends)
     if out is None:
@@ -4819,8 +5328,7 @@ def launch_gluon_dsa_prefill_topk_fp8_rows_gfx950(
         gluon_dsa_prefill_topk_fp8_rows_gfx950[grid](
             q[start:end],
             q_rows_scales[start:end],
-            index_k_cache.view(torch.float8_e4m3fn),
-            index_k_cache.view(torch.float32),
+            *_scaled_index_k_views(index_k_cache, index_k_format),
             weights[start:end],
             kv_workspace_slots,
             row_starts[start:end],
@@ -4840,14 +5348,14 @@ def launch_gluon_dsa_prefill_topk_fp8_rows_gfx950(
             PAGE_SIZE=int(page_size),
             PAGE_STRIDE_BYTES=page_stride_bytes,
             NUM_HEADS=q.shape[1],
-            HEAD_DIM=q.shape[2],
+            HEAD_DIM=_rows_head_dim(q),
             ROWS=rows_per_program,
             BLOCK_N=block_n,
             CHUNK_N=chunk_n,
             WARPS_M=_BF16_PREFILL_NUM_WARPS,
             WARPS_N=1,
             NUM_STAGES=_BF16_PREFILL_NUM_STAGES,
-            Q_FP8=q_scales is not None,
+            Q_FORMAT=_ROWS_Q_FORMATS[q.dtype],
             USE_BUFFER_LOAD=_fp8_rows_buffer_load(index_k_cache),
             USE_BUFFER_STORE=logits.nbytes < 2**31,
             num_warps=_BF16_PREFILL_NUM_WARPS,

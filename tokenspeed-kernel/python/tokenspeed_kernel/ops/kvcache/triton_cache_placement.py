@@ -53,6 +53,7 @@ def _translate_virtual_slots(
     VIRTUAL_COUNT: tl.constexpr,
     DEGREE: tl.constexpr,
     RANK: tl.constexpr,
+    INVALID: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
@@ -61,9 +62,10 @@ def _translate_virtual_slots(
     safe = tl.maximum(raw, 0)
     local, owner = virtual_block_to_local(safe // ROWS, DEGREE, RANK)
     owner = owner & (raw >= ROWS) & (raw < VIRTUAL_COUNT * ROWS)
-    slot = tl.where(owner, local * ROWS + safe % ROWS, 0)
+    slot = tl.where(owner, local * ROWS + safe % ROWS, INVALID)
     tl.store(destination + offsets, slot, mask=active)
-    tl.store(owner_mask + offsets, owner, mask=active)
+    if owner_mask is not None:
+        tl.store(owner_mask + offsets, owner, mask=active)
 
 
 def virtual_slots_to_local(
@@ -127,6 +129,7 @@ def virtual_slots_to_local(
             VIRTUAL_COUNT=virtual_block_count,
             DEGREE=degree,
             RANK=rank,
+            INVALID=0,
             BLOCK=256,
         )
     else:
@@ -142,6 +145,69 @@ def virtual_slots_to_local(
         out.copy_(torch.where(owned, local, 0))
         owner_mask.copy_(owned)
     return out, owner_mask
+
+
+def virtual_pages_to_local_table(
+    pages: torch.Tensor,
+    *,
+    pages_per_block: int,
+    virtual_block_count: int,
+    degree: int,
+    rank: int,
+) -> torch.Tensor:
+    """Translate a virtual page table to ``rank``'s local pages in one launch.
+
+    Page ``p`` lies in virtual block ``p // pages_per_block``, which
+    :func:`virtual_slots_to_local`'s rule places on one rank at the same
+    offset: translating pages with ``rows_per_page=pages_per_block`` is
+    translating their first token slots and dividing by the page size. Pages
+    ``rank`` does not hold (page 0's block, blocks past the capacity,
+    negative entries and other ranks' blocks) become -1 rather than a safe 0,
+    so the table carries its own ownership.
+
+    Args:
+        pages: Int32 or int64 virtual page ids of any shape.
+        pages_per_block: Pages per virtual block.
+        virtual_block_count: Scheduler capacity including null block 0.
+        degree: Number of owners (the KVP group width).
+        rank: Owner index in [0, degree).
+
+    Returns:
+        A contiguous int32 tensor of ``pages``' shape: local pages, or -1.
+    """
+    if pages_per_block <= 0 or virtual_block_count <= 1 or degree <= 0:
+        raise ValueError(
+            "virtual page geometry must be positive and include usable pages"
+        )
+    if not 0 <= rank < degree:
+        raise ValueError("virtual page owner rank is out of range")
+    if pages.dtype not in (torch.int32, torch.int64):
+        raise TypeError("virtual pages must be int32 or int64")
+    out = torch.empty(pages.shape, dtype=torch.int32, device=pages.device)
+    if pages.numel() == 0:
+        return out
+    if pages.is_cuda or pages.device.type == "npu":
+        _translate_virtual_slots[(triton.cdiv(pages.numel(), 256),)](
+            pages.contiguous(),
+            out,
+            None,
+            pages.numel(),
+            ROWS=pages_per_block,
+            VIRTUAL_COUNT=virtual_block_count,
+            DEGREE=degree,
+            RANK=rank,
+            INVALID=-1,
+            BLOCK=256,
+        )
+        return out
+    local, owned = virtual_slots_to_local(
+        pages,
+        rows_per_page=pages_per_block,
+        virtual_block_count=virtual_block_count,
+        degree=degree,
+        rank=rank,
+    )
+    return out.copy_(torch.where(owned, local, -1))
 
 
 @triton.jit(do_not_specialize=["COUNT"])
@@ -718,3 +784,113 @@ def kvp_local_visible_lengths(
         out.copy_(before * page_size + (after > before) * (visible_lengths % page_size))
         if local_lengths is not None:
             local_lengths.copy_(out[:, -1])
+
+
+# A mixed round's decode rows start past its extends: inputs at any alignment.
+@triton.jit(
+    do_not_specialize=["PSTRIDE", "COLS", "OFFSET"],
+    do_not_specialize_on_alignment=["Prefix", "SeqLens"],
+)
+def _decode_visible_lengths(
+    Prefix,
+    SeqLens,
+    LocalOut,
+    CacheOut,
+    PSTRIDE,
+    COLS,
+    OFFSET,
+    QUERIES: tl.constexpr,
+    GROUPS: tl.constexpr,
+    PAGE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    q = tl.arange(0, BLOCK)
+    live = q < QUERIES
+    length = tl.maximum(tl.load(SeqLens + row).to(tl.int32) + OFFSET + q, 0)
+    page = length // PAGE
+    before = tl.load(Prefix + row * PSTRIDE + page, live, 0)
+    after = tl.load(Prefix + row * PSTRIDE + page + 1, live & (page < COLS), 0)
+    local = before * PAGE + tl.where(after > before, length % PAGE, 0)
+    tl.store(LocalOut + row * QUERIES + q, local, live)
+    cache = tl.maximum(local, 1)
+    for group in tl.static_range(GROUPS):
+        tl.store(CacheOut + (row * QUERIES + q) * GROUPS + group, cache, live)
+
+
+def kvp_decode_visible_lengths(
+    page_prefix: torch.Tensor,
+    seq_lens: torch.Tensor,
+    *,
+    offset: int,
+    queries: int,
+    groups: int,
+    page_size: int,
+    local_lengths: torch.Tensor,
+    cache_lengths: torch.Tensor,
+) -> None:
+    """:func:`kvp_local_visible_lengths` of a decode's query endpoints, and
+    the kernel cache lengths derived from them, in one launch.
+
+    Query ``q < queries`` of request ``r`` ends at ``max(seq_lens[r] + offset
+    + q, 0)``; its local token count goes to ``local_lengths[r * queries + q]``
+    and, at least one, to ``cache_lengths`` at ``(r * queries + q) * groups +
+    g`` for every ``g < groups``: the endpoints, translation, clamp and
+    repeat a decode over ``groups`` folded head groups would run as separate
+    launches, value for value.
+
+    Args:
+        page_prefix: Exclusive owned-page counts [batch, max_pages + 1] from
+            compact_kvp_pages, rows contiguous.
+        seq_lens: Global sequence lengths [batch], contiguous.
+        offset: First query's endpoint relative to ``seq_lens``.
+        queries: Query rows per request.
+        groups: Copies of each cache length.
+        page_size: Tokens per kernel page.
+        local_lengths: Contiguous int32 [batch * queries] output.
+        cache_lengths: Contiguous int32 [batch * queries * groups] output.
+    """
+    batch = seq_lens.shape[0]
+    if (
+        seq_lens.dim() != 1
+        or not seq_lens.is_contiguous()
+        or page_prefix.dim() != 2
+        or page_prefix.shape[0] != batch
+        or page_prefix.stride(1) != 1
+        or queries < 1
+        or groups < 1
+    ):
+        raise ValueError("decode visible lengths need [batch] lengths and prefix rows")
+    if (
+        local_lengths.shape != (batch * queries,)
+        or cache_lengths.shape != (batch * queries * groups,)
+        or local_lengths.dtype != torch.int32
+        or cache_lengths.dtype != torch.int32
+        or not local_lengths.is_contiguous()
+        or not cache_lengths.is_contiguous()
+    ):
+        raise ValueError("decode visible lengths need contiguous int32 outputs")
+    if seq_lens.is_cuda:
+        if batch:
+            _decode_visible_lengths[(batch,)](
+                page_prefix,
+                seq_lens,
+                local_lengths,
+                cache_lengths,
+                page_prefix.stride(0),
+                page_prefix.shape[1] - 1,
+                offset,
+                queries,
+                groups,
+                page_size,
+                triton.next_power_of_2(queries),
+            )
+        return
+    endpoints = (
+        seq_lens.to(torch.int32)[:, None]
+        + torch.arange(offset, offset + queries, dtype=torch.int32)
+    ).clamp_min(0)
+    local = torch.empty_like(endpoints)
+    kvp_local_visible_lengths(page_prefix, endpoints, page_size=page_size, out=local)
+    local_lengths.copy_(local.reshape(-1))
+    cache_lengths.copy_(local.reshape(-1).clamp_min(1).repeat_interleave(groups))

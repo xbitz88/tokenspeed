@@ -259,7 +259,7 @@ class TestFinishTailHitCopyCudaTest:
         return make_arena(plan, "cuda")
 
     def test_the_hitters_block_holds_the_published_partial_page_byte_for_byte(self):
-        ts = pytest.importorskip("tokenspeed_scheduler")
+        ts = pytest.importorskip("tokenspeed_engine.scheduler")
         from test.runtime.scheduler_driver import (
             advance_scheduler,
             make_extend_result_event,
@@ -272,9 +272,13 @@ class TestFinishTailHitCopyCudaTest:
         page_count = arena.plan.group("kv").page_count
         scheduler = ts.Scheduler(
             make_config(
+                prefix_cache_evict_policy="lru",
+                prefix_cache_gds_prefill_cost=None,
+                prefix_cache_gds_disk_block_costs=(),
                 num_device_pages=page_count,
                 max_scheduled_tokens=256,
                 max_batch_size=4,
+                max_resident_requests=4,
                 prefix_granularity=self.PAGE,
                 num_host_pages=0,
                 disable_l2_cache=True,
@@ -285,6 +289,9 @@ class TestFinishTailHitCopyCudaTest:
                 max_retracted_requests=0,
                 host_write_policy="write_through",
                 prefill_decode_interval=0,
+                prefill_decode_min_interval=0,
+                max_consecutive_prefill_rounds=0,
+                prefill_interval_min_decoding=0,
                 storage_config=None,
                 cache_groups=[
                     ts.CacheGroupConfig(
@@ -294,6 +301,8 @@ class TestFinishTailHitCopyCudaTest:
                         attn_kind=ts.AttnKind.Full,
                     )
                 ],
+                num_disk_pages=0,
+                disk_config=None,
             )
         )
 
@@ -394,7 +403,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
 
     @pytest.mark.parametrize("held", ["store", "forward", "forward_and_store"])
     def test_pages_a_plan_reuses_reach_the_host_as_the_prompts_left_them(self, held):
-        ts = pytest.importorskip("tokenspeed_scheduler")
+        ts = pytest.importorskip("tokenspeed_engine.scheduler")
         from test.runtime.cache_pool_test_utils import (
             make_mha_memory_plan,
             make_pool,
@@ -469,6 +478,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
             kvp_rank=0,
             nprocs_per_node=1,
             world_cpu_group=None,
+            block_alignment=1,
         )
         # A model executor without a model (none is loaded here): the fields
         # its page copy and page zeroing read, and no drafter for the handle
@@ -488,11 +498,15 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
         handle.bind_forward_thread()
         try:
             scheduler_config = make_config(
+                prefix_cache_evict_policy="lru",
+                prefix_cache_gds_prefill_cost=None,
+                prefix_cache_gds_disk_block_costs=(),
                 num_device_pages=scheduler_cache_geometry_from_pool(
                     pool
                 ).num_device_pages,
                 max_scheduled_tokens=256,
                 max_batch_size=4,
+                max_resident_requests=4,
                 prefix_granularity=self.PAGE,
                 num_host_pages=executor.num_host_pages,
                 disable_l2_cache=False,
@@ -504,7 +518,12 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
                 storage_config=None,
                 host_write_policy="write_back",
                 prefill_decode_interval=0,
+                prefill_decode_min_interval=0,
+                max_consecutive_prefill_rounds=0,
+                prefill_interval_min_decoding=0,
                 cache_groups=pool_to_cache_groups(pool),
+                num_disk_pages=0,
+                disk_config=None,
             )
             scheduler = ts.Scheduler(scheduler_config)
 
@@ -535,7 +554,9 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
                 )
                 plan = scheduler.next_execution_plan()
                 assert list(plan.remote_decode.request_ids) == list(rids)
-                assert not cache_ops_from_plan(plan).device
+                assert not cache_ops_from_plan(
+                    plan, request_admission={}.__getitem__
+                ).device
                 assert not any(len(pages) for pages in plan.pages_to_zero.values())
                 advance_scheduler(
                     scheduler, [ts.PD.SucceededEvent(rid) for rid in rids]
@@ -544,7 +565,9 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
             def execute(plan):
                 # The round's Device work, all of it enqueued by the handle
                 # when it returns.
-                cache_ops = cache_ops_from_plan(plan).device
+                cache_ops = cache_ops_from_plan(
+                    plan, request_admission={}.__getitem__
+                ).device
                 assert handle.execute(plan, None, cache_ops=cache_ops) is None
                 return cache_ops
 
@@ -584,7 +607,9 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
                 hit_b, hit_c = forwards(plan)[0].extend_prefix_lens
                 assert (hit_b, hit_c) == (41, 32)
                 assert plan.remote_decode is None
-                (store,) = cache_ops_from_plan(plan).device
+                (store,) = cache_ops_from_plan(
+                    plan, request_admission={}.__getitem__
+                ).device
                 assert list(store.source_pinned) == [False]
                 assert [list(rows) for rows in store.src_pages] == [[tail_a, tail_e]]
                 # B copies A's tail into E's; C's new page, A's tail, is zeroed.
@@ -717,7 +742,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
         plan writes page X back to Host block 1 and restores the image into
         X; Host block 1 then comes back into page Y.
         """
-        ts = pytest.importorskip("tokenspeed_scheduler")
+        ts = pytest.importorskip("tokenspeed_engine.scheduler")
         from test.runtime.cache_pool_test_utils import (
             make_mha_memory_plan,
             make_pool,
@@ -782,6 +807,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
             kvp_rank=0,
             nprocs_per_node=1,
             world_cpu_group=None,
+            block_alignment=1,
         )
         # A model executor without a model, as above; the plans here copy and
         # zero no page.
@@ -835,6 +861,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
                             request_pool_index=1,
                             snapshot_slot=1,
                             transfers=(CacheTransfer(0, z, 1, "", 0),),
+                            admission_id=1,
                         ),
                         _WriteBackOp(2, z, 2),
                     ],
@@ -851,6 +878,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
                             snapshot_slot=1,
                             transfers=(CacheTransfer(0, 1, y, "", 0),),
                             source_tier=(HostTier.SNAPSHOT_POOL,),
+                            admission_id=1,
                         )
                     ],
                 )
@@ -880,6 +908,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
                             snapshot_slot=1,
                             transfers=(CacheTransfer(0, 1, x, "", 0),),
                             source_tier=(HostTier.SNAPSHOT_POOL,),
+                            admission_id=1,
                         ),
                     ],
                 )
@@ -904,6 +933,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
                             snapshot_slot=1,
                             transfers=(CacheTransfer(0, 1, y, "", 0),),
                             source_tier=(HostTier.L2,),
+                            admission_id=1,
                         )
                     ],
                 )
@@ -930,7 +960,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
         writes Y back to Host block 1, and block 1 comes back into page Z
         with X's bytes.
         """
-        ts = pytest.importorskip("tokenspeed_scheduler")
+        ts = pytest.importorskip("tokenspeed_engine.scheduler")
         from test.runtime.cache_pool_test_utils import (
             make_mha_memory_plan,
             make_pool,
@@ -994,6 +1024,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
             kvp_rank=0,
             nprocs_per_node=1,
             world_cpu_group=None,
+            block_alignment=1,
         )
         # A model executor without a model, as above.
         model_executor = ModelExecutor.__new__(ModelExecutor)
@@ -1057,6 +1088,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
                                 snapshot_slot=1,
                                 transfers=(CacheTransfer(0, 1, z, "", 0),),
                                 source_tier=(HostTier.L2,),
+                                admission_id=1,
                             )
                         ],
                     )

@@ -70,15 +70,18 @@ def _config(
         model_is_mrope=False,
         autotune_cache_key=None,
         prefill_only=False,
+        full_vocab_top_k=0,
+        full_vocab_top_k_solution=None,
         input_logprob_chunk_tokens=1024,
         decode_only_attention=False,
         prefill_graph_capture_batch_sizes=None,
         enable_speculative_sampling=False,
+        enable_dp_local_cuda_graph=False,
         query_shard_size=1,
         query_shard_rank=0,
         prefill_graph_max_tokens=256,
         enable_memory_saver=False,
-        enable_drafter_prefill_graph=False,
+        acl_graph_memory_policy="discard",
     )
 
 

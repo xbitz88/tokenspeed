@@ -44,6 +44,7 @@ fn request_events_pair_admission_with_completion_and_transfer_failure() {
                 1,
                 None,
                 Role::Decode,
+                false,
                 FinishLog {
                     enabled: true,
                     request_stats,
@@ -54,19 +55,26 @@ fn request_events_pair_admission_with_completion_and_transfer_failure() {
             );
             let mut state = RequestState::new(vec![5, 6], 1, BTreeSet::new(), true, None, false);
             state.created_time = wall_seconds() - 1.0;
+            p.assign_admission(&mut state);
             p.register("ok".to_owned(), state);
-            p.remote_prefill_done("ok", 7, 1, None);
+            p.remote_prefill_done(
+                "ok",
+                7,
+                1,
+                None,
+                None,
+                (std::time::SystemTime::now(), std::time::Instant::now()),
+            );
             p.finish_remote_prefill_only("ok");
-            p.register(
-                "failed".to_owned(),
-                RequestState::new(vec![8, 9], 3, BTreeSet::new(), true, None, false),
-            );
+            let mut failed = RequestState::new(vec![8, 9], 3, BTreeSet::new(), true, None, false);
+            p.assign_admission(&mut failed);
+            p.register("failed".to_owned(), failed);
             p.fail_transfer("failed");
             p.fail_transfer("failed");
-            p.register(
-                "duplicate".to_owned(),
-                RequestState::new(vec![10, 11], 1, BTreeSet::new(), true, None, false),
-            );
+            let mut duplicate =
+                RequestState::new(vec![10, 11], 1, BTreeSet::new(), true, None, false);
+            p.assign_admission(&mut duplicate);
+            p.register("duplicate".to_owned(), duplicate);
             let mut refused = RequestState::new(vec![12], 1, BTreeSet::new(), true, None, false);
             refused.abort("duplicate request ID", true, Some(409));
             assert_eq!(
@@ -74,7 +82,14 @@ fn request_events_pair_admission_with_completion_and_transfer_failure() {
                 1
             );
             assert!(p.state("duplicate").unwrap().finished_reason.is_none());
-            p.remote_prefill_done("duplicate", 12, 0, None);
+            p.remote_prefill_done(
+                "duplicate",
+                12,
+                0,
+                None,
+                None,
+                (std::time::SystemTime::now(), std::time::Instant::now()),
+            );
             assert_eq!(
                 p.finish_remote_prefill_only("duplicate").released,
                 ["duplicate"]

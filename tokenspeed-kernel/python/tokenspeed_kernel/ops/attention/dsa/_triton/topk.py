@@ -22,6 +22,10 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.kvcache.index_k_scale import (
+    index_k_scale_ue8m0,
+    index_k_scale_value,
+)
 from tokenspeed_kernel.ops.kvcache.triton import (
     _index_k_layernorm_fp8_scatter_args,
     _index_k_layernorm_fp8_scatter_row,
@@ -104,73 +108,6 @@ def mark_forced_initial_local_logits(
         initial_tokens=int(initial_tokens),
         local_tokens=int(local_tokens),
         BLOCK=block,
-        num_warps=4,
-        num_stages=1,
-    )
-
-
-@triton.jit
-def _scrub_nonfinite_logits_kernel(
-    logits_ptr,
-    logits_row_stride,
-    seq_lens_ptr,
-    # Width follows the block table; runtime so every width shares one binary.
-    num_cols,
-    NEXT_N: tl.constexpr,
-    SPLITS: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    row = tl.program_id(0).to(tl.int64)
-    # Verify row j of a request sees its seq_len - (NEXT_N - 1 - j) causal candidates.
-    seq_len = tl.load(seq_lens_ptr + row // NEXT_N).to(tl.int32)
-    length = seq_len - (NEXT_N - 1) + (row % NEXT_N).to(tl.int32)
-    length = tl.minimum(tl.maximum(length, 0), num_cols)
-    for start in range(tl.program_id(1) * BLOCK, length, SPLITS * BLOCK):
-        cols = start + tl.arange(0, BLOCK)
-        ptrs = logits_ptr + row * logits_row_stride + cols
-        score = tl.load(ptrs, mask=cols < length, other=0.0)
-        bad = (score != score) | (score == float("inf"))
-        tl.store(ptrs, float("-inf"), mask=(cols < length) & bad)
-
-
-def scrub_nonfinite_logits(
-    logits: torch.Tensor, seq_lens: torch.Tensor, *, next_n: int
-) -> None:
-    """Set NaN and +inf scores to -inf in each row's causal candidates.
-
-    Row ``r`` holds verify row ``r % next_n`` of request ``r // next_n``,
-    whose candidates are the first ``seq_lens[r // next_n] - next_n + 1 +
-    r % next_n`` columns (clamped to the width). Columns past them are left as
-    they are: the length-aware top-k kernels never read them, so the work
-    follows the context, not the width.
-
-    Args:
-        logits: ``[requests * next_n, candidates]`` FP32 scores, unit column
-            stride; mutated.
-        seq_lens: ``[requests]`` context length per request.
-        next_n: Query rows per request (1 for plain decode).
-    """
-    if logits.dim() != 2 or logits.stride(1) != 1:
-        raise ValueError("logits must be a 2-D tensor with unit column stride")
-    if next_n < 1 or seq_lens.shape != (logits.shape[0] // next_n,):
-        raise ValueError(
-            f"seq_lens must have shape ({logits.shape[0]} // next_n,) for "
-            f"next_n={next_n}, got {tuple(seq_lens.shape)}"
-        )
-    if logits.shape[0] % next_n:
-        raise ValueError(f"{logits.shape[0]} rows are not whole requests of {next_n}")
-    if logits.numel() == 0:
-        return
-    seq_lens = seq_lens.to(device=logits.device, dtype=torch.int32).contiguous()
-    splits = 16
-    _scrub_nonfinite_logits_kernel[(logits.shape[0], splits)](
-        logits,
-        logits.stride(0),
-        seq_lens,
-        num_cols=logits.shape[1],
-        NEXT_N=next_n,
-        SPLITS=splits,
-        BLOCK=1024,
         num_warps=4,
         num_stages=1,
     )
@@ -644,6 +581,8 @@ def _index_k_write_quantize_query_kernel(
     NG: tl.constexpr,
     BLOCK_NG: tl.constexpr,
     FP8_MAX: tl.constexpr,
+    MXFP4: tl.constexpr,
+    UE8M0: tl.constexpr,
     DIM: tl.constexpr,
     HEADS_PER_PROGRAM: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
@@ -691,6 +630,8 @@ def _index_k_write_quantize_query_kernel(
             NG,
             BLOCK_NG,
             FP8_MAX,
+            MXFP4,
+            UE8M0,
         )
 
 
@@ -855,7 +796,7 @@ def combine_topk_weights(
     return out
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["block_table_stride", "logits_stride", "max_seq_len"])
 def _dsa_decode_logits_fp8_kernel(
     q,
     index_k_fp8,
@@ -876,6 +817,7 @@ def _dsa_decode_logits_fp8_kernel(
     max_seq_len,
     num_heads: tl.constexpr,
     head_dim: tl.constexpr,
+    UE8M0: tl.constexpr,
     num_groups: tl.constexpr,
     softmax_scale: tl.constexpr,
     q_len_per_req: tl.constexpr,
@@ -944,11 +886,14 @@ def _dsa_decode_logits_fp8_kernel(
                     mask=valid[:, None] & (dims[None, :] < head_dim),
                     other=0.0,
                 ).to(tl.float32)
-                k_scale = tl.load(
-                    index_k_scale + scale_base + dim_start // 128,
-                    mask=valid,
-                    other=0.0,
-                ).to(tl.float32)
+                k_scale = index_k_scale_value(
+                    tl.load(
+                        index_k_scale + scale_base + dim_start // 128,
+                        mask=valid,
+                        other=0,
+                    ),
+                    UE8M0,
+                )
                 head_score += tl.sum(
                     k_vals * k_scale[:, None] * q_vals[None, :], axis=1
                 )
@@ -989,6 +934,7 @@ def _dsa_prefill_logits_fp8_kernel(
     page_stride_bytes: tl.constexpr,
     num_heads: tl.constexpr,
     head_dim: tl.constexpr,
+    UE8M0: tl.constexpr,
     num_groups: tl.constexpr,
     softmax_scale: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -1032,11 +978,14 @@ def _dsa_prefill_logits_fp8_kernel(
                 mask=valid[:, None] & (dims[None, :] < head_dim),
                 other=0.0,
             ).to(tl.float32)
-            k_scale = tl.load(
-                index_k_scale + scale_base + dim_start // 128,
-                mask=valid,
-                other=0.0,
-            ).to(tl.float32)
+            k_scale = index_k_scale_value(
+                tl.load(
+                    index_k_scale + scale_base + dim_start // 128,
+                    mask=valid,
+                    other=0,
+                ),
+                UE8M0,
+            )
             head_score += tl.sum(k_vals * k_scale[:, None] * q_vals[None, :], axis=1)
         scores += (
             tl.maximum(head_score, 0.0, propagate_nan=tl.PropagateNan.ALL) * head_weight
@@ -1688,7 +1637,7 @@ def dsa_decode_topk_fp8(
     _dsa_decode_logits_fp8_kernel[grid](
         q,
         index_k_cache.view(torch.float8_e4m3fn),
-        index_k_cache.view(torch.float32),
+        index_k_cache.view(torch.int32),
         weights,
         seq_lens,
         block_table,
@@ -1705,6 +1654,7 @@ def dsa_decode_topk_fp8(
         max_seq_len=max_seq_len,
         num_heads=q.shape[1],
         head_dim=q.shape[2],
+        UE8M0=index_k_scale_ue8m0(),
         num_groups=q.shape[2] // 128,
         softmax_scale=float(softmax_scale),
         q_len_per_req=q_len_per_req,
@@ -1799,7 +1749,7 @@ def dsa_prefill_topk_fp8(
         _dsa_prefill_logits_fp8_kernel[grid](
             q[start:end],
             index_k_cache.view(torch.float8_e4m3fn),
-            index_k_cache.view(torch.float32),
+            index_k_cache.view(torch.int32),
             weights[start:end],
             kv_workspace_slots,
             row_starts[start:end],
@@ -1812,6 +1762,7 @@ def dsa_prefill_topk_fp8(
             page_stride_bytes=page_stride_bytes,
             num_heads=q.shape[1],
             head_dim=q.shape[2],
+            UE8M0=index_k_scale_ue8m0(),
             num_groups=q.shape[2] // 128,
             softmax_scale=float(softmax_scale),
             BLOCK_N=block_n,
@@ -1924,6 +1875,5 @@ __all__ = [
     "local_topk_to_global_slots",
     "mark_forced_initial_local_logits",
     "quantize_index_query_weights",
-    "scrub_nonfinite_logits",
     "workspace_topk_to_global_slots",
 ]

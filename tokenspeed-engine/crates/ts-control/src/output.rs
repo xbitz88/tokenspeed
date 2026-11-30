@@ -24,7 +24,7 @@
 use std::sync::Arc;
 use std::{
     collections::{HashMap, VecDeque},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use ts_scheduler::{profile, ForwardBatchView, ForwardEvent, ForwardEventKind, SchedulerAbortView};
@@ -35,6 +35,7 @@ use crate::{
     codec::{Reader, Writer},
     request::{AbortCode, FinishReason, InputLogprobs, RequestState},
     request_stats::{self, wall_seconds, RequestTimings},
+    request_timing::EventStamp,
 };
 
 const NUMERICAL_ERROR: &str = "Request terminated: numerical corruption (NaN logits or \
@@ -42,6 +43,37 @@ const NUMERICAL_ERROR: &str = "Request terminated: numerical corruption (NaN log
 
 /// How long an abort for a request not registered yet is kept.
 const PENDING_ABORT_TTL: Duration = Duration::from_secs(300);
+
+/// A row's [`ForwardResult::request_ends`] entry once the device ended its
+/// request, in that forward or an earlier one (`REQUEST_ENDED` in
+/// `tokenspeed_kernel.ops.metadata.stop_conditions`); 0 while it runs.
+pub const REQUEST_ENDED: i32 = 1;
+/// The entry when the device ended the request but could not complete a
+/// decode state it defers (`REQUEST_ENDED_INCOMPLETE`).
+pub const REQUEST_ENDED_INCOMPLETE: i32 = 2;
+
+/// Owned, flat binary output. A row is borrowed only while committing this result.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FullVocabOutput {
+    /// Shared-normalizer sampled logprobs in output-token order.
+    pub logprobs: Vec<f64>,
+    /// Little-endian binary rows, including unaccepted verify slots.
+    pub rows: Vec<u8>,
+    /// Fixed byte width of each binary row.
+    pub row_bytes: usize,
+}
+
+impl FullVocabOutput {
+    /// Borrow a sampled logprob and its matching row without per-row allocation.
+    pub fn row(&self, index: usize) -> Option<(f64, &[u8])> {
+        let logprob = *self.logprobs.get(index)?;
+        let start = index.checked_mul(self.row_bytes)?;
+        Some((
+            logprob,
+            self.rows.get(start..start.checked_add(self.row_bytes)?)?,
+        ))
+    }
+}
 
 /// One forward's results, read once its device-to-host copy landed.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -59,6 +91,10 @@ pub struct ForwardResult {
     pub output_token_cumulative_probs: Option<Vec<f64>>,
     /// Per-row NaN-guard flags; `None` with the guard off.
     pub nan_flags: Option<Vec<i32>>,
+    /// Per row, whether the device ended the request ([`REQUEST_ENDED`],
+    /// [`REQUEST_ENDED_INCOMPLETE`]) or not (0): what a cache that defers
+    /// decode state (`OutputProcessor::defers_decode_state`) publishes on.
+    pub request_ends: Option<Vec<i32>>,
     /// P role: each row's sampled token and the drafter's candidates, the
     /// bootstrap payload a completed prompt's remote decode carries; `None`
     /// on the other roles.
@@ -80,6 +116,8 @@ pub struct ForwardResult {
     /// The top-k alternatives of each prefill row's sampled token, in
     /// prefill output order, when the forward asked for them.
     pub output_top_logprobs: Option<TopLogprobs>,
+    /// Binary rows and their shared-normalizer sampled logprobs, including verify padding.
+    pub full_vocab_topk: Option<FullVocabOutput>,
 }
 
 pub use ts_wire::output::TopLogprobs;
@@ -129,6 +167,7 @@ impl ForwardResult {
         });
         out.option(self.grammar_terminated_at.as_deref(), Writer::i32s);
         out.option(self.input_token_logprobs.as_deref(), Writer::f64s);
+        out.option(self.request_ends.as_deref(), Writer::i32s);
         out.finish()
     }
 
@@ -146,6 +185,7 @@ impl ForwardResult {
         })?;
         let grammar_terminated_at = reader.option(Reader::i32s)?;
         let input_token_logprobs = reader.option(Reader::f64s)?;
+        let request_ends = reader.option(Reader::i32s)?;
         reader.finish(Self {
             output_tokens,
             output_lengths,
@@ -153,6 +193,7 @@ impl ForwardResult {
             // Not shared: the engine refuses the diagnostic under a pipeline.
             output_token_cumulative_probs: None,
             nan_flags,
+            request_ends,
             next_input_ids,
             serving_compiles: None,
             grammar_terminated_at,
@@ -160,6 +201,7 @@ impl ForwardResult {
             // A pipeline computes no alternatives: the ingress refuses them.
             input_top_logprobs: None,
             output_top_logprobs: None,
+            full_vocab_topk: None,
         })
     }
 }
@@ -198,7 +240,8 @@ pub struct HistorySeeds {
 /// before the seeded tail remain unspecified. A forward seeds its committed
 /// prefix after a prefix-cache hit, a slot handoff, a retracted request's restore into
 /// another slot, or a PD decode landing. Ownership is per admission, not
-/// per request id, which clients may reuse.
+/// per request id, which clients may reuse. Only the request's latest slot
+/// holds its current history; returning to an earlier slot must seed again.
 ///
 /// A model that reads at most `lookback` committed tokens behind the
 /// frontier (an n-gram hash, say) needs only those seeded: a 200K-token
@@ -234,6 +277,12 @@ impl HistoryRows {
                 .state(rid)
                 .ok_or_else(|| CommitError::History(rid.clone()))?;
             let held = self.owners.insert(slot, state.admission) == Some(state.admission);
+            if !held {
+                // An old row becomes stale as this request advances elsewhere.
+                // Forget it on a move, including before a prefix-zero extend.
+                self.owners
+                    .retain(|other_slot, owner| *other_slot == slot || *owner != state.admission);
+            }
             let total = state.prompt_ids.len() + state.output_ids.len();
             let boundary = if i < batch.num_extends {
                 batch.extend_prefix_lens[i].max(0) as usize
@@ -298,6 +347,10 @@ pub struct StreamedOutput {
     /// The top-k alternatives of `output_ids`, when the request asked for
     /// them.
     pub output_top_logprobs: Option<TopLogprobs>,
+    /// Terminal request timing metadata; absent from intermediate outputs.
+    pub request_timing: Option<ts_wire::RequestTiming>,
+    /// Validated rows for exactly output_ids.
+    pub output_full_vocab_topk: Vec<u8>,
 }
 
 /// What committing a forward produced.
@@ -371,6 +424,13 @@ pub enum CommitError {
     /// A decode row kept no token although its request runs.
     #[error("decode request {0} kept no token")]
     EmptyDecode(String),
+    /// The device ended a request but could not complete the decode state
+    /// it defers: the state its finish would publish lacks accepted tokens.
+    #[error("request {0} ended with a deferred decode state the device did not complete")]
+    IncompleteDecodeState(String),
+    /// A cache that defers decode state needs the device's request ends.
+    #[error("forward result lacks {0}")]
+    MissingColumn(&'static str),
     /// The P role's bootstrap token disagrees with the drafter's candidates.
     #[error("request {rid} sampled {sampled}, but its first speculative candidate is {candidate}")]
     BootstrapMismatch {
@@ -449,13 +509,14 @@ pub enum Role {
     Decode,
 }
 
-fn finish(rid: &str, nan_detected: bool) -> ForwardEvent {
-    // Abort rather than Finish keeps numerically corrupted KV out of the
-    // prefix caches.
-    let kind = if nan_detected {
-        ForwardEventKind::Abort
-    } else {
+fn finish(rid: &str, publishable: bool) -> ForwardEvent {
+    // Abort rather than Finish keeps the request's pages out of the prefix
+    // caches: numerically corrupted KV, or a deferred decode state the device
+    // did not end the request with (`OutputProcessor::defers_decode_state`).
+    let kind = if publishable {
         ForwardEventKind::Finish
+    } else {
+        ForwardEventKind::Abort
     };
     event(kind, rid, Vec::new(), 0)
 }
@@ -475,16 +536,28 @@ pub struct FinishLog {
 /// Per-request latency samples and token totals since the last drain.
 #[derive(Debug, Default)]
 pub struct RequestMetrics {
+    /// Detail for admission/no-attempt terminal samples.
+    pub peer_local_reasons: Vec<String>,
+    /// Expected and actually consumed remote tokens per finished hinted request.
+    pub peer_usage: Vec<(Option<u64>, u64, &'static str)>,
+    /// Unfinished lookup/admission intervals closed by request completion.
+    pub peer_stops: Vec<(String, Option<Instant>, Option<Instant>, bool)>,
     /// Time from request creation to its first output token.
     pub ttft_seconds: Vec<f64>,
     /// Time from request creation to its end (role-specific end boundary).
     pub request_seconds: Vec<f64>,
     /// Decode phase: first token to request end (plain and decode roles).
     pub decode_seconds: Vec<f64>,
-    /// Decode seconds per generated token after the first one.
+    /// Gap between consecutive nonempty output blocks, per token in the later block.
     pub tpot_seconds: Vec<f64>,
+    /// First actual output to request end, per token after the first output block.
+    pub e2e_tpot_seconds: Vec<f64>,
     /// Output tokens the requests produced, including the bootstrap token.
     pub completion_tokens: u64,
+    /// One output-token count per ended request, including zero-token ends.
+    pub completion_token_samples: Vec<u64>,
+    /// Mean output tokens per verify round, including bonus, per ended request.
+    pub spec_decode_accept_length_samples: Vec<f64>,
 }
 
 /// The admitted requests and their outputs.
@@ -499,13 +572,26 @@ pub struct OutputProcessor {
     /// Tokens a request's buffers hold; committing past it is a bug.
     physical_context_len: Option<i64>,
     role: Role,
+    /// A cache group defers its decode state to a request's end
+    /// (`Scheduler::defers_decode_state`, KDA): the device completes it in
+    /// the forward its stop criteria end, and says so in
+    /// `ForwardResult::request_ends`. A finish the device did not end (a
+    /// grammar's end under `ignore_eos`, a client abort) ends with an abort,
+    /// which publishes nothing; a state the device could not complete stops
+    /// the engine.
+    defers_decode_state: bool,
+    /// Actual DP and attention-TP identity; unknown until supplied by the host.
+    timing_ranks: Option<(i64, i64)>,
     finish_log: FinishLog,
     /// When the last commit ran, for the request stats' decode steps.
     last_commit_at: f64,
-    /// Requests registered so far, numbering each admission.
+    /// Identities allocated so far, before data-plane admission.
     admissions: u64,
     metrics_enabled: bool,
     /// Metric deltas since the event loop last drained them.
+    peer_stops: Vec<(String, Option<Instant>, Option<Instant>, bool)>,
+    peer_local_reasons: Vec<String>,
+    peer_samples: Vec<(Option<u64>, u64, &'static str)>,
     generated_tokens: u64,
     prompt_tokens: u64,
     cache_hit_tokens: u64,
@@ -513,7 +599,10 @@ pub struct OutputProcessor {
     request_seconds: Vec<f64>,
     decode_seconds: Vec<f64>,
     tpot_seconds: Vec<f64>,
+    e2e_tpot_seconds: Vec<f64>,
     completion_tokens: u64,
+    completion_token_samples: Vec<u64>,
+    spec_decode_accept_length_samples: Vec<f64>,
     /// The OTLP trace exporter, when tracing is on. Presence also widens
     /// the request-stats clock: the trace needs the same timestamps.
     trace: Option<Arc<crate::trace::TracePublisher>>,
@@ -521,13 +610,16 @@ pub struct OutputProcessor {
 
 impl OutputProcessor {
     /// A processor for `spec_num_tokens`-wide verify (or none), the
-    /// server's `stream_interval` and the engine's `role`, logging the
-    /// finish lines `finish_log` selects.
+    /// server's `stream_interval` and the engine's `role`, whose cache
+    /// `defers_decode_state` or not, logging the finish lines `finish_log`
+    /// selects.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         spec_num_tokens: Option<usize>,
         stream_interval: i64,
         physical_context_len: Option<i64>,
         role: Role,
+        defers_decode_state: bool,
         finish_log: FinishLog,
         metrics_enabled: bool,
         trace: Option<Arc<crate::trace::TracePublisher>>,
@@ -539,11 +631,16 @@ impl OutputProcessor {
             stream_interval,
             physical_context_len,
             role,
+            defers_decode_state,
+            timing_ranks: None,
             finish_log,
             last_commit_at: 0.0,
             admissions: 0,
             metrics_enabled,
             trace,
+            peer_stops: Vec::new(),
+            peer_local_reasons: Vec::new(),
+            peer_samples: Vec::new(),
             generated_tokens: 0,
             prompt_tokens: 0,
             cache_hit_tokens: 0,
@@ -551,18 +648,35 @@ impl OutputProcessor {
             request_seconds: Vec::new(),
             decode_seconds: Vec::new(),
             tpot_seconds: Vec::new(),
+            e2e_tpot_seconds: Vec::new(),
             completion_tokens: 0,
+            completion_token_samples: Vec::new(),
+            spec_decode_accept_length_samples: Vec::new(),
         }
+    }
+
+    /// Attach the actual DP and attention-TP ranks to terminal request metadata.
+    pub fn with_timing_ranks(mut self, dp_rank: i64, tp_rank: i64) -> Self {
+        self.timing_ranks = Some((dp_rank, tp_rank));
+        self
     }
 
     /// Per-request latency samples and token totals since the last drain.
     pub fn take_request_metrics(&mut self) -> RequestMetrics {
         RequestMetrics {
+            peer_stops: std::mem::take(&mut self.peer_stops),
+            peer_local_reasons: std::mem::take(&mut self.peer_local_reasons),
+            peer_usage: std::mem::take(&mut self.peer_samples),
             ttft_seconds: std::mem::take(&mut self.ttft_seconds),
             request_seconds: std::mem::take(&mut self.request_seconds),
             decode_seconds: std::mem::take(&mut self.decode_seconds),
             tpot_seconds: std::mem::take(&mut self.tpot_seconds),
+            e2e_tpot_seconds: std::mem::take(&mut self.e2e_tpot_seconds),
             completion_tokens: std::mem::take(&mut self.completion_tokens),
+            completion_token_samples: std::mem::take(&mut self.completion_token_samples),
+            spec_decode_accept_length_samples: std::mem::take(
+                &mut self.spec_decode_accept_length_samples,
+            ),
         }
     }
 
@@ -608,24 +722,91 @@ impl OutputProcessor {
         }
     }
 
-    /// Log a request's stats line as it leaves the processor.
-    fn log_end(&mut self, rid: &str, state: &RequestState) {
-        self.log_finished(rid, state);
+    /// Complete terminal response metadata and collect existing request stats.
+    fn complete_request(
+        &mut self,
+        rid: &str,
+        state: &RequestState,
+        outputs: &mut [StreamedOutput],
+    ) {
+        self.complete_response(rid, state, outputs);
         if self.metrics_enabled {
+            if let Some(usage) = &state.peer_usage {
+                if usage.lookup_at.is_some() || usage.admission_at.is_some() {
+                    self.peer_stops.push((
+                        rid.to_owned(),
+                        usage.lookup_at,
+                        usage.admission_at,
+                        state.to_abort,
+                    ));
+                }
+                let actual = usage.actual.unwrap_or(0);
+                let outcome = if actual > 0 {
+                    "used"
+                } else if state.to_abort {
+                    "aborted"
+                } else {
+                    usage.disposition
+                };
+                if matches!(outcome, "admission" | "not_attempted") {
+                    self.peer_local_reasons.push(
+                        usage
+                            .local_reason
+                            .clone()
+                            .unwrap_or_else(|| format!("{outcome}_unknown")),
+                    );
+                }
+                self.peer_samples.push((usage.expected, actual, outcome));
+            }
             // Cache and prompt totals feed the derived cache metrics.
             self.prompt_tokens += state.prompt_len.max(0) as u64;
             self.cache_hit_tokens += state.cached_tokens.max(0) as u64;
-            self.completion_tokens += state.output_ids.len() as u64;
+            let completion_tokens = state.output_ids.len() as u64;
+            self.completion_tokens += completion_tokens;
+            self.completion_token_samples.push(completion_tokens);
+            if let Some(accept_length) = request_stats::accept_draft_tokens(state) {
+                self.spec_decode_accept_length_samples.push(accept_length);
+            }
             self.collect_request_latencies(state);
         }
     }
 
-    fn log_finished(&self, rid: &str, state: &RequestState) {
+    /// Sample completion once and attach timing to the terminal response, when emitted.
+    fn complete_response(
+        &mut self,
+        rid: &str,
+        state: &RequestState,
+        outputs: &mut [StreamedOutput],
+    ) {
+        self.collect_stream_end(state, wall_seconds());
         if let Some(trace) = &state.ttft {
             trace.finish(rid, state);
         }
+        // Keep the existing backend completion boundary even with logging disabled.
+        let finished = EventStamp::now();
+        let finished_at = finished.wall_seconds();
+        if let Some(output) = outputs
+            .last_mut()
+            .filter(|output| output.rid == rid && output.finish_reason.is_some())
+        {
+            let role = match self.role {
+                Role::Plain => "plain",
+                Role::Prefill => "prefill",
+                Role::Decode => "decode",
+            };
+            output.request_timing = Some(state.request_timing.finish(
+                role,
+                self.timing_ranks,
+                state.created_time,
+                &finished,
+            ));
+        }
+        self.log_finished(rid, state, finished_at);
+    }
+
+    /// Log the completion boundary already sampled by the response lifecycle.
+    fn log_finished(&self, rid: &str, state: &RequestState, finished_at: f64) {
         if self.finish_log.enabled && tracing::enabled!(tracing::Level::INFO) {
-            let finished_at = wall_seconds();
             let stats = state
                 .timings
                 .as_ref()
@@ -659,8 +840,9 @@ impl OutputProcessor {
     ///
     /// A prefill role's request ends when its KV transfer completes, so its
     /// request time includes the transfer; a decode role's request ends
-    /// after generation, and its decode time starts when the bootstrap token
-    /// landed. Both report the role-local views fluentllm's P/D servers do.
+    /// after generation, and its decode time starts at its first local
+    /// decode output, after the bootstrap token landed. Both report the
+    /// role-local views fluentllm's P/D servers do.
     fn collect_request_latencies(&mut self, state: &RequestState) {
         let created = state.created_time;
         if created <= 0.0 {
@@ -678,9 +860,20 @@ impl OutputProcessor {
         }
         let decode = (finish - first).max(0.0);
         self.decode_seconds.push(decode);
-        let generated = state.output_ids.len().saturating_sub(1);
-        if generated > 0 {
-            self.tpot_seconds.push(decode / generated as f64);
+    }
+
+    /// Finish the stream metric even when a terminal path publishes no final block.
+    /// These are engine output boundaries; TTFT and RequestTime keep their own clocks.
+    fn collect_stream_end(&mut self, state: &RequestState, finished: f64) {
+        if !self.metrics_enabled || self.role == Role::Prefill {
+            return;
+        }
+        if let Some(seconds) = state
+            .stream_output_timing
+            .as_ref()
+            .and_then(|timing| timing.e2e_tpot(finished))
+        {
+            self.e2e_tpot_seconds.push(seconds);
         }
     }
 
@@ -728,6 +921,14 @@ impl OutputProcessor {
         self.spec_num_tokens
     }
 
+    /// Whether this rank can collect sampled PD first-output summaries.
+    pub(crate) fn ttft_sampling_enabled(&self) -> bool {
+        self.finish_log.enabled
+            && self.finish_log.ttft_percentage > 0
+            && self.role != Role::Plain
+            && tracing::enabled!(target: "ts_control::request_stats", tracing::Level::INFO)
+    }
+
     /// When `rid` reached the scheduler's waiting queue, the first time this
     /// is asked after it did: a retraction re-queues
     /// a request without re-stamping it.
@@ -735,16 +936,65 @@ impl OutputProcessor {
         self.states.get_mut(rid)?.submitted_at.take()
     }
 
+    /// Observe KV-ready waiting once, only for a request that starts decode.
+    pub fn take_decode_ready_at(&mut self, rid: &str) -> Option<Instant> {
+        let state = self.states.get_mut(rid)?;
+        let at = state.decode_ready_at.take();
+        if state.to_abort || state.finished() {
+            return None;
+        }
+        at
+    }
+
     /// Stamp `rid`'s arrival in the scheduler's waiting queue.
     pub fn mark_submitted(&mut self, rid: &str, at: Instant) {
         if let Some(state) = self.states.get_mut(rid) {
             state.submitted_at = Some(at);
+            if let Some(trace) = state.ttft.as_mut() {
+                let now = trace.ms();
+                trace.submitted_ms.get_or_insert(now);
+            }
+        }
+    }
+
+    /// Stamp the first plan selecting a sampled request, before DP agreement.
+    /// Remote admission reserves the D landing pages; it is not a forward.
+    pub fn mark_planned(&mut self, rids: &[String], remote_admission: bool) {
+        if self.finish_log.ttft_percentage == 0 {
+            return;
+        }
+        for rid in rids {
+            if let Some(trace) = self
+                .states
+                .get_mut(rid)
+                .and_then(|state| state.ttft.as_mut())
+            {
+                let now = trace.ms();
+                if remote_admission {
+                    trace.remote_admitted_ms.get_or_insert(now);
+                } else {
+                    trace.planned_ms.get_or_insert(now);
+                }
+            }
         }
     }
 
     /// Requests admitted and not ended.
     pub fn num_running(&self) -> usize {
         self.states.len()
+    }
+
+    /// Usage attribution for a running peer-hinted request.
+    pub(crate) fn peer_usage(&mut self, rid: &str) -> Option<&mut crate::request::PeerUsage> {
+        self.states.get_mut(rid)?.peer_usage.as_mut()
+    }
+
+    /// Prompt plus committed output tokens of every request the rank holds.
+    pub fn num_resident_tokens(&self) -> i64 {
+        self.states
+            .values()
+            .map(|state| state.prompt_len + state.output_ids.len() as i64)
+            .sum()
     }
 
     /// A running request's state.
@@ -757,10 +1007,7 @@ impl OutputProcessor {
         state: &mut RequestState,
         bootstrap: Option<&ts_pd::BootstrapInfo>,
     ) {
-        if self.finish_log.enabled
-            && self.finish_log.ttft_percentage > 0
-            && tracing::enabled!(target: "ts_control::request_stats", tracing::Level::INFO)
-        {
+        if self.ttft_sampling_enabled() {
             state.ttft = bootstrap.and_then(|b| {
                 request_stats::TtftTrace::sample(self.finish_log.ttft_percentage, self.role, b)
             });
@@ -775,10 +1022,24 @@ impl OutputProcessor {
         }
     }
 
-    /// Admit a request. An abort that arrived before it applies now.
-    pub fn register(&mut self, rid: String, mut state: RequestState) {
-        self.admissions += 1;
+    /// Give a new request its identity before either plane registers it.
+    pub fn assign_admission(&mut self, state: &mut RequestState) {
+        assert_eq!(
+            state.admission, 0,
+            "request already has an admission identity"
+        );
+        self.admissions = self
+            .admissions
+            .checked_add(1)
+            .expect("admission identity exhausted");
         state.admission = self.admissions;
+    }
+
+    /// Register a request whose identity was assigned before data-plane admission.
+    /// An abort that arrived before it applies now.
+    pub fn register(&mut self, rid: String, mut state: RequestState) {
+        assert_ne!(state.admission, 0, "assign an identity before registration");
+        state.request_timing.accepted = Some(EventStamp::now());
         if let Some(index) = self.pending_aborts.iter().position(|(id, _)| *id == rid) {
             self.pending_aborts.remove(index);
             state.abort("AbortReq from client", false, None);
@@ -819,45 +1080,86 @@ impl OutputProcessor {
         }
         state.finished_output = false;
         if !state.to_abort || state.abort_notify_client {
-            committed.outputs =
-                Self::stream_state(rid, &mut state, self.stream_interval, self.spec_num_tokens)
-                    .into_iter()
-                    .collect();
+            committed.outputs = Self::stream_state(
+                rid,
+                &mut state,
+                self.stream_interval,
+                self.spec_num_tokens,
+                self.metrics_enabled,
+                Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_seconds),
+            )
+            .into_iter()
+            .collect();
         }
-        self.log_end(rid, &state);
+        self.complete_request(rid, &state, &mut committed.outputs);
         self.trace_end(rid, &state);
         committed.released.push(rid.to_owned());
         committed
     }
 
-    /// D role: the prefill node's KV landed. Its first token joins the
-    /// output, which streams with the next commit.
+    /// D role: the prefill node's KV landed. Its bootstrap token joins the
+    /// output, which streams with the next local commit. The landing closes
+    /// the queue/prefill boundary but does not start the decode window: the
+    /// first local decode output is the role's first token, so a wait for a
+    /// decode permit stays in TTFT rather than TPOT.
     pub fn remote_prefill_done(
         &mut self,
         rid: &str,
         bootstrap_token: i32,
         cached_tokens: i64,
         bootstrap_logprob: Option<f64>,
+        bootstrap_topk_row: Option<Vec<u8>>,
+        kv_ready_at: (SystemTime, Instant),
     ) {
         let Some(state) = self.states.get_mut(rid) else {
             return;
         };
+        if self.metrics_enabled {
+            state.decode_ready_at.get_or_insert_with(Instant::now);
+        }
         if let Some(trace) = &mut state.ttft {
             trace.transfer_done_ms = Some(trace.ms());
         }
         state.cached_tokens = cached_tokens;
+        if state.full_vocab_top_k > 0 {
+            let packed =
+                bootstrap_topk_row
+                    .zip(bootstrap_logprob)
+                    .and_then(|(mut row, logprob)| {
+                        ts_wire::topk::validate_row(
+                            &mut row,
+                            bootstrap_token,
+                            logprob,
+                            state.full_vocab_top_k,
+                            state.full_vocab_topk_vocab_size,
+                        )
+                        .is_ok()
+                        .then_some(row)
+                    });
+            match packed {
+                Some(row) => state.output_full_vocab_topk.extend(row),
+                None => {
+                    state.finished_reason = Some(FinishReason::abort(
+                        "remote prefill omitted or corrupted its full-vocabulary row",
+                    ));
+                    return;
+                }
+            }
+        }
         state.output_ids.push(bootstrap_token);
+        state.request_timing.kv_ready(
+            EventStamp::at(kv_ready_at.0, kv_ready_at.1),
+            state.output_ids.len(),
+        );
         if let Some(tokens) = &mut state.reasoning_tokens {
             tokens.push([bootstrap_token]);
         }
-        if (self.metrics_enabled || state.timings.is_some()) && state.first_token_time == 0.0 {
-            // The decode node never samples this token; its arrival is the
-            // decode role's first-token boundary.
-            state.first_token_time = wall_seconds();
-            if let Some(timings) = state.timings.as_mut() {
-                timings.mark_prefill_done(state.first_token_time);
-                timings.mark_first_token(state.first_token_time);
-            }
+        if let Some(timings) = state.timings.as_mut() {
+            // The remote bootstrap token is not this role's first output.
+            // Its landing closes the prefill/queue boundary; the first
+            // local decode commit stamps `first_token_time`, so the wait for
+            // a decode permit is TTFT, not decode time.
+            timings.mark_prefill_done(wall_seconds());
         }
         if state.return_logprob {
             match bootstrap_logprob {
@@ -901,10 +1203,16 @@ impl OutputProcessor {
         }
         let mut state = self.states.remove(rid).expect("present above");
         if !state.to_abort || state.abort_notify_client {
-            committed.outputs =
-                Self::stream_state(rid, &mut state, self.stream_interval, self.spec_num_tokens)
-                    .into_iter()
-                    .collect();
+            committed.outputs = Self::stream_state(
+                rid,
+                &mut state,
+                self.stream_interval,
+                self.spec_num_tokens,
+                self.metrics_enabled,
+                Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_seconds),
+            )
+            .into_iter()
+            .collect();
         }
         let kind = if state.to_abort {
             ForwardEventKind::Abort
@@ -912,7 +1220,7 @@ impl OutputProcessor {
             ForwardEventKind::Finish
         };
         committed.events.push(event(kind, rid, Vec::new(), 0));
-        self.log_end(rid, &state);
+        self.complete_request(rid, &state, &mut committed.outputs);
         self.trace_end(rid, &state);
         committed.released.push(rid.to_owned());
         committed
@@ -930,12 +1238,18 @@ impl OutputProcessor {
             state.abort("PD/EPD remote transfer failed or timed out", true, None);
         }
         if state.abort_notify_client {
-            committed.outputs =
-                Self::stream_state(rid, &mut state, self.stream_interval, self.spec_num_tokens)
-                    .into_iter()
-                    .collect();
+            committed.outputs = Self::stream_state(
+                rid,
+                &mut state,
+                self.stream_interval,
+                self.spec_num_tokens,
+                self.metrics_enabled,
+                Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_seconds),
+            )
+            .into_iter()
+            .collect();
         }
-        self.log_finished(rid, &state);
+        self.complete_request(rid, &state, &mut committed.outputs);
         self.trace_end(rid, &state);
         committed.released.push(rid.to_owned());
         committed
@@ -984,10 +1298,18 @@ impl OutputProcessor {
             self.pending_aborts.remove(index);
         }
         state.finished_output = false;
-        self.log_finished(rid, &state);
-        Self::stream_state(rid, &mut state, self.stream_interval, self.spec_num_tokens)
-            .into_iter()
-            .collect()
+        let mut outputs: Vec<_> = Self::stream_state(
+            rid,
+            &mut state,
+            self.stream_interval,
+            self.spec_num_tokens,
+            self.metrics_enabled,
+            Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_seconds),
+        )
+        .into_iter()
+        .collect();
+        self.complete_response(rid, &state, &mut outputs);
+        outputs
     }
 
     /// The ids of the requests registered and not ended.
@@ -1005,12 +1327,18 @@ impl OutputProcessor {
         };
         if state.abort_notify_client {
             state.finished_output = false;
-            committed.outputs =
-                Self::stream_state(rid, &mut state, self.stream_interval, self.spec_num_tokens)
-                    .into_iter()
-                    .collect();
+            committed.outputs = Self::stream_state(
+                rid,
+                &mut state,
+                self.stream_interval,
+                self.spec_num_tokens,
+                self.metrics_enabled,
+                Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_seconds),
+            )
+            .into_iter()
+            .collect();
         }
-        self.log_finished(rid, &state);
+        self.complete_response(rid, &state, &mut committed.outputs);
         committed.released.push(rid.to_owned());
         committed
     }
@@ -1033,12 +1361,18 @@ impl OutputProcessor {
         }
         if !state.to_abort || state.abort_notify_client {
             state.finished_output = false;
-            committed.outputs =
-                Self::stream_state(rid, &mut state, self.stream_interval, self.spec_num_tokens)
-                    .into_iter()
-                    .collect();
+            committed.outputs = Self::stream_state(
+                rid,
+                &mut state,
+                self.stream_interval,
+                self.spec_num_tokens,
+                self.metrics_enabled,
+                Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_seconds),
+            )
+            .into_iter()
+            .collect();
         }
-        self.log_end(rid, &state);
+        self.complete_request(rid, &state, &mut committed.outputs);
         self.trace_end(rid, &state);
         committed.released.push(rid.to_owned());
         committed
@@ -1063,6 +1397,8 @@ impl OutputProcessor {
                     &mut state,
                     self.stream_interval,
                     self.spec_num_tokens,
+                    self.metrics_enabled,
+                    Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_seconds),
                 ));
             } else if state.abort_notify_client {
                 committed.outputs.extend(Self::stream_state(
@@ -1070,9 +1406,11 @@ impl OutputProcessor {
                     &mut state,
                     self.stream_interval,
                     self.spec_num_tokens,
+                    self.metrics_enabled,
+                    Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_seconds),
                 ));
             }
-            self.log_end(&abort.request_id, &state);
+            self.complete_request(&abort.request_id, &state, &mut committed.outputs);
             self.trace_end(&abort.request_id, &state);
             committed.released.push(abort.request_id.clone());
         }
@@ -1102,7 +1440,7 @@ impl OutputProcessor {
             let chunk_len = i64::from(batch.input_lengths[i]);
             let mut row = (0, 0, 0);
             if let Some(state) = state {
-                if state.return_logprob {
+                if state.return_logprob && state.full_vocab_top_k == 0 {
                     plan.sampled_top_k = plan.sampled_top_k.max(state.top_logprobs_num);
                 }
                 let lo = chunk_start.max(state.logprob_start_len);
@@ -1247,12 +1585,29 @@ impl OutputProcessor {
         if let Some(flags) = &result.nan_flags {
             check("nan_flags", flags.len())?;
         }
+        if let Some(ends) = &result.request_ends {
+            check("request_ends", ends.len())?;
+        } else if self.defers_decode_state {
+            return Err(CommitError::MissingColumn("request_ends"));
+        }
         if let Some(probs) = &result.output_token_cumulative_probs {
             if probs.len() != result.output_tokens.len() {
                 return Err(CommitError::TokenColumn {
                     tokens: result.output_tokens.len(),
                     column: "output_token_cumulative_probs",
                     found: probs.len(),
+                });
+            }
+        }
+
+        if let Some(packed) = &result.full_vocab_topk {
+            if packed.logprobs.len() != result.output_tokens.len()
+                || packed.logprobs.len().checked_mul(packed.row_bytes) != Some(packed.rows.len())
+            {
+                return Err(CommitError::TokenColumn {
+                    tokens: result.output_tokens.len(),
+                    column: "full_vocab_topk",
+                    found: packed.logprobs.len(),
                 });
             }
         }
@@ -1282,6 +1637,18 @@ impl OutputProcessor {
         for i in 0..batch.num_extends {
             if let Some(state) = self.states.get_mut(&batch.request_ids[i]) {
                 let hit = i64::from(batch.extend_prefix_lens[i] + batch.extend_replay_lens[i]);
+                if let Some(usage) = &mut state.peer_usage {
+                    // Replayed positions execute again. Count only the remote interval
+                    // below the first committed forward's actual starting position.
+                    usage.actual.get_or_insert_with(|| {
+                        usage.window.map_or(0, |(begin, end)| {
+                            batch.extend_prefix_lens[i]
+                                .min(end)
+                                .saturating_sub(begin)
+                                .max(0) as u64
+                        })
+                    });
+                }
                 state.cached_tokens += (hit - state.computed_length).max(0);
             }
         }
@@ -1305,6 +1672,7 @@ impl OutputProcessor {
                 .output_token_cumulative_probs
                 .as_ref()
                 .map(|probs| window(probs, pt, output_length));
+            let full_vocab_start = pt;
             let is_decode = i >= batch.num_extends;
             // The prefill rows' sampled-token alternatives, in prefill output
             // order.
@@ -1327,6 +1695,10 @@ impl OutputProcessor {
             let mid_chunk = !is_decode
                 && batch.extend_prefix_lens[i] + batch.input_lengths[i] < batch.prefill_lengths[i];
             let nan_flag = result.nan_flags.as_ref().is_some_and(|flags| flags[i] != 0);
+            let request_end = result.request_ends.as_ref().map_or(0, |ends| ends[i]);
+            if request_end == REQUEST_ENDED_INCOMPLETE {
+                return Err(CommitError::IncompleteDecodeState(rid.to_owned()));
+            }
 
             let Some(state) = self.states.get_mut(rid) else {
                 // It ended while this forward was in flight. The forward still
@@ -1437,7 +1809,42 @@ impl OutputProcessor {
                 _ => -1,
             };
             let before = state.output_ids.len();
+            let mut invalid_full_vocab = false;
             for (j, &token) in model_ids.iter().enumerate() {
+                let full_logprob = if state.full_vocab_top_k > 0 {
+                    match result
+                        .full_vocab_topk
+                        .as_ref()
+                        .and_then(|rows| rows.row(full_vocab_start + j))
+                    {
+                        Some((logprob, packed)) => {
+                            let start = state.output_full_vocab_topk.len();
+                            state.output_full_vocab_topk.extend_from_slice(packed);
+                            if let Err(error) = ts_wire::topk::validate_row(
+                                &mut state.output_full_vocab_topk[start..],
+                                token,
+                                logprob,
+                                state.full_vocab_top_k,
+                                state.full_vocab_topk_vocab_size,
+                            ) {
+                                state.output_full_vocab_topk.truncate(start);
+                                state
+                                    .finished_reason
+                                    .get_or_insert_with(|| FinishReason::abort(error.to_string()));
+                                invalid_full_vocab = true;
+                                break;
+                            }
+                            Some(logprob)
+                        }
+                        _ => {
+                            state.finished_reason.get_or_insert_with(|| FinishReason::abort("full-vocabulary export is missing or invalid for an accepted token"));
+                            invalid_full_vocab = true;
+                            break;
+                        }
+                    }
+                } else {
+                    None
+                };
                 state.output_ids.push(token);
                 if let Some(tokens) = &mut state.reasoning_tokens {
                     tokens.push([token]);
@@ -1454,8 +1861,10 @@ impl OutputProcessor {
                     }
                 }
                 if state.return_logprob {
-                    if let Some(lp) = model_logprobs.as_ref().and_then(|lps| lps.get(j)) {
-                        state.output_logprobs.push(*lp);
+                    if let Some(lp) = full_logprob
+                        .or_else(|| model_logprobs.as_ref().and_then(|lps| lps.get(j)).copied())
+                    {
+                        state.output_logprobs.push(lp);
                     }
                     if let Some(prob) = model_cumulative_probs
                         .as_ref()
@@ -1511,9 +1920,17 @@ impl OutputProcessor {
                     break;
                 }
             }
+            if self.role == Role::Plain && !is_decode && !state.output_ids.is_empty() {
+                state
+                    .request_timing
+                    .kv_ready(EventStamp::now(), state.output_ids.len());
+            }
             if is_decode && self.metrics_enabled {
                 self.generated_tokens += (state.output_ids.len() - before) as u64;
             }
+            // The role's first output token. On a decode role this is the
+            // first local decode commit, after any wait for a decode permit;
+            // a remote prefill's bootstrap token alone does not stamp it.
             if (self.metrics_enabled || state.timings.is_some())
                 && state.first_token_time == 0.0
                 && !state.output_ids.is_empty()
@@ -1531,7 +1948,11 @@ impl OutputProcessor {
             // P role: the final chunk's drafter candidates ride its result,
             // so the remote decode the scheduler emits is self-contained.
             let mut spec_candidate_ids = Vec::new();
-            if self.role == Role::Prefill && !model_ids.is_empty() && !nan_detected {
+            if self.role == Role::Prefill
+                && !model_ids.is_empty()
+                && !nan_detected
+                && !invalid_full_vocab
+            {
                 if let Some(candidates) =
                     result.next_input_ids.as_ref().and_then(|rows| rows.get(i))
                 {
@@ -1554,19 +1975,18 @@ impl OutputProcessor {
             extend.spec_candidate_ids = spec_candidate_ids;
             committed.events.push(extend);
 
-            if self.role == Role::Prefill {
+            if self.role == Role::Prefill && !nan_detected && !invalid_full_vocab {
                 // A numerically corrupted prompt's KV must never transfer:
-                // the abort stops the remote decode. Otherwise the transfer
-                // owns the pages until it succeeds or fails, and the output
-                // goes out then.
-                if nan_detected {
-                    committed.events.push(finish(rid, true));
-                    self.release(rid, &mut committed);
-                }
+                // it falls through to emit its terminal abort (unless the
+                // client already cancelled) and send Abort to stop the remote
+                // decode. Otherwise the transfer owns the pages until it
+                // succeeds or fails, and the output goes out then.
                 continue;
             }
+            let publishable =
+                !nan_detected && (!self.defers_decode_state || request_end == REQUEST_ENDED);
             if state.to_abort && state.finished() {
-                committed.events.push(finish(rid, nan_detected));
+                committed.events.push(finish(rid, publishable));
                 if state.abort_notify_client {
                     streamed.push(rid);
                 } else {
@@ -1576,7 +1996,7 @@ impl OutputProcessor {
             }
             streamed.push(rid);
             if state.finished() {
-                committed.events.push(finish(rid, nan_detected));
+                committed.events.push(finish(rid, publishable));
             } else if is_decode && state.decode_reserve != Some(output_length as i32) {
                 // The scheduler keeps a request's decode reservation until it
                 // is sent another (a retraction's image carries it too), so
@@ -1597,10 +2017,19 @@ impl OutputProcessor {
 
     fn release(&mut self, rid: &str, committed: &mut Committed) {
         if let Some(state) = self.states.remove(rid) {
-            self.log_end(rid, &state);
+            self.complete_request(rid, &state, &mut committed.outputs);
             self.trace_end(rid, &state);
             committed.released.push(rid.to_owned());
         }
+    }
+
+    /// Pair the sample destination with its output clock, only when collected.
+    fn tpot_observation(
+        metrics_enabled: bool,
+        role: Role,
+        samples: &mut Vec<f64>,
+    ) -> Option<(&mut Vec<f64>, f64)> {
+        (metrics_enabled && role != Role::Prefill).then(|| (samples, wall_seconds()))
     }
 
     /// The output due from one request this step, at its stream interval,
@@ -1611,9 +2040,26 @@ impl OutputProcessor {
         state: &mut RequestState,
         stream_interval: i64,
         spec_num_tokens: Option<usize>,
+        metrics_enabled: bool,
+        tpot_observation: Option<(&mut Vec<f64>, f64)>,
     ) -> Option<StreamedOutput> {
         if !state.output_due(stream_interval) {
             return None;
+        }
+        // The normal path stamps `first_token_time` at the first local decode
+        // commit. A decode request that finishes at landing has no such
+        // commit: its bootstrap token is the only output. This fallback
+        // covers that case (and any terminal stream before a commit) without
+        // making a non-streaming request wait for its forced flush.
+        if (metrics_enabled || state.timings.is_some())
+            && state.first_token_time == 0.0
+            && !state.output_ids.is_empty()
+        {
+            let first = wall_seconds();
+            state.first_token_time = first;
+            if let Some(timings) = state.timings.as_mut() {
+                timings.mark_first_token(first);
+            }
         }
         if state.finished() {
             state.finished_output = true;
@@ -1633,6 +2079,22 @@ impl OutputProcessor {
         let output_ids = state.output_ids[sent..].to_vec();
         state.send_token_offset = state.output_ids.len();
         let n_new = output_ids.len();
+        if n_new > 0 {
+            if let Some((samples, now)) = tpot_observation {
+                if let Some(timing) = &mut state.stream_output_timing {
+                    samples.push((now - timing.last_output).max(0.0) / n_new as f64);
+                    timing.last_output = now;
+                    timing.output_tokens += n_new;
+                } else {
+                    state.stream_output_timing = Some(crate::request::StreamOutputTiming {
+                        first_output: now,
+                        last_output: now,
+                        first_chunk_tokens: n_new,
+                        output_tokens: n_new,
+                    });
+                }
+            }
+        }
         let output_logprobs = if state.return_logprob {
             let start = state.output_logprobs.len().saturating_sub(n_new);
             state.output_logprobs[start..].to_vec()
@@ -1669,6 +2131,7 @@ impl OutputProcessor {
             )
         });
         Some(StreamedOutput {
+            request_timing: None,
             rid: rid.to_owned(),
             output_ids,
             finish_reason: state.finished_reason.as_ref().map(FinishReason::wire_type),
@@ -1682,6 +2145,17 @@ impl OutputProcessor {
             spec: spec_num_tokens.map(|_| (state.spec_verify_ct, state.accept_draft_tokens)),
             input_logprobs,
             output_top_logprobs,
+            output_full_vocab_topk: if state.full_vocab_top_k > 0 {
+                let row_bytes = ts_wire::topk::row_bytes(state.full_vocab_top_k);
+                assert_eq!(
+                    state.output_full_vocab_topk.len(),
+                    n_new * row_bytes,
+                    "full-vocabulary rows must match committed tokens"
+                );
+                std::mem::take(&mut state.output_full_vocab_topk)
+            } else {
+                Vec::new()
+            },
         })
     }
 
@@ -1691,17 +2165,25 @@ impl OutputProcessor {
     fn stream(&mut self, rids: &[&str], released: &mut Vec<String>) -> Vec<StreamedOutput> {
         let interval = self.stream_interval;
         let spec = self.spec_num_tokens;
+        let metrics_enabled = self.metrics_enabled;
         let mut outputs = Vec::with_capacity(rids.len());
         for &rid in rids {
             let Some(state) = self.states.get_mut(rid) else {
                 continue;
             };
-            if let Some(output) = Self::stream_state(rid, state, interval, spec) {
+            if let Some(output) = Self::stream_state(
+                rid,
+                state,
+                interval,
+                spec,
+                metrics_enabled,
+                Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_seconds),
+            ) {
                 outputs.push(output);
             }
             if state.finished() {
                 let (_, state) = self.states.remove_entry(rid).expect("present above");
-                self.log_end(rid, &state);
+                self.complete_request(rid, &state, &mut outputs);
                 self.trace_end(rid, &state);
                 released.push(rid.to_owned());
             }
@@ -1715,6 +2197,197 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
+
+    #[test]
+    fn request_timing_returns_actual_prefill_output_count_once_without_logs() {
+        for stream in [true, false] {
+            for replay_prefill in [true, false] {
+                let mut p = processor(None).with_timing_ranks(2, 0);
+                let mut state =
+                    RequestState::new(vec![1, 2, 3], 4, BTreeSet::new(), stream, None, false);
+                state.created_time = wall_seconds() - 5.0;
+                let created = state.created_time;
+                register_state(&mut p, "timing".to_owned(), state);
+                let first = p
+                    .commit(
+                        &batch(&[("timing", 3, 0, 3)], 1),
+                        None,
+                        &result(&[4, 5, 6], &[3]),
+                    )
+                    .unwrap();
+                assert!(first
+                    .outputs
+                    .iter()
+                    .all(|output| output.request_timing.is_none()));
+                let first_boundary = p
+                    .state("timing")
+                    .unwrap()
+                    .request_timing
+                    .finish("plain", Some((2, 0)), created, &EventStamp::now())
+                    .events
+                    .kv_ready
+                    .unwrap();
+                // A resumed prefill must preserve the original readiness boundary.
+                let next = if replay_prefill {
+                    batch(&[("timing", 1, 3, 4)], 1)
+                } else {
+                    batch(&[("timing", 1, 0, 3)], 0)
+                };
+                let final_output = p.commit(&next, None, &result(&[7], &[1])).unwrap();
+                let output = &final_output.outputs[0];
+                let timing = output.request_timing.as_ref().unwrap();
+                assert_eq!(timing.kv_output_tokens, Some(3));
+                assert_eq!(output.completion_tokens, 4);
+                assert_eq!(output.rid, "timing");
+                assert_eq!(output.finish_reason, Some("length"));
+                assert_eq!(timing.role, "plain");
+                assert_eq!((timing.dp_rank, timing.tp_rank), (Some(2), Some(0)));
+                let accepted = timing.events.accepted.as_ref().unwrap();
+                let kv_ready = timing.events.kv_ready.as_ref().unwrap();
+                let finished = &timing.events.finished;
+                assert_eq!(kv_ready, &first_boundary);
+                let mono_ns = |stamp: &ts_wire::RequestTimestamp| {
+                    stamp.ts_mono_ns.as_ref().unwrap().parse::<u128>().unwrap()
+                };
+                assert!(mono_ns(accepted) <= mono_ns(kv_ready));
+                assert!(mono_ns(kv_ready) <= mono_ns(finished));
+                let finished_s = finished.ts_unix_ns.parse::<u128>().unwrap() as f64 / 1e9;
+                assert!((timing.e2e_latency_s.unwrap() - (finished_s - created)).abs() < 1e-6);
+                assert_eq!(timing.clock.clock_sync, "unknown");
+                assert_eq!(timing.clock.clock_uncertainty_ns, None);
+                assert!(!timing.clock.process_instance_id.is_empty());
+                assert_eq!(p.num_running(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn request_timing_preserves_pd_landing_time_for_one_token_request() {
+        let mut p = OutputProcessor::new(
+            None,
+            1,
+            None,
+            Role::Decode,
+            false,
+            NO_FINISH_LOG,
+            false,
+            None,
+        );
+        register(&mut p, "one", 3, 1, &[]);
+        let observed = (SystemTime::now(), Instant::now());
+        p.remote_prefill_done("one", 9, 0, None, None, observed);
+        let c = p.finish_remote_prefill_only("one");
+        let timing = c.outputs[0].request_timing.as_ref().unwrap();
+        assert_eq!(timing.kv_output_tokens, Some(1));
+        assert_eq!(c.outputs[0].completion_tokens, 1);
+        assert_eq!(timing.role, "decode");
+        assert_eq!((timing.dp_rank, timing.tp_rank), (None, None));
+        assert_eq!(
+            timing.events.kv_ready.as_ref().unwrap().ts_unix_ns,
+            observed
+                .0
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+                .to_string(),
+        );
+        assert!(p.finish_remote_prefill_only("one").outputs.is_empty());
+    }
+
+    #[test]
+    fn request_timing_transfer_failure_keeps_missing_kv_boundary() {
+        let mut p = OutputProcessor::new(
+            None,
+            1,
+            None,
+            Role::Decode,
+            false,
+            NO_FINISH_LOG,
+            true,
+            None,
+        );
+        register(&mut p, "failed", 3, 8, &[]);
+        let c = p.fail_transfer("failed");
+        let timing = c.outputs[0].request_timing.as_ref().unwrap();
+        assert!(timing.events.accepted.is_some());
+        assert_eq!(timing.kv_output_tokens, None);
+        assert_eq!(timing.events.kv_ready, None);
+        assert_eq!(c.outputs[0].finish_reason, Some("abort"));
+        assert_eq!(timing.e2e_latency_s, None);
+        let metrics = p.take_request_metrics();
+        assert_eq!(metrics.completion_token_samples, vec![0]);
+        assert_eq!(p.take_request_tokens(), (3, 0));
+        assert!(p.fail_transfer("failed").outputs.is_empty());
+        assert!(p.take_request_metrics().completion_token_samples.is_empty());
+    }
+
+    #[test]
+    fn request_timing_rejection_has_no_registration_or_readiness() {
+        let mut p = processor(None);
+        let mut state = RequestState::new(vec![1], 1, BTreeSet::new(), true, None, false);
+        state.abort("invalid request", true, None);
+        let outputs = p.publish_finished_at_admission("invalid", state);
+        let timing = outputs[0].request_timing.as_ref().unwrap();
+        assert_eq!(timing.events.accepted, None);
+        assert_eq!(timing.events.kv_ready, None);
+        assert_eq!(timing.kv_output_tokens, None);
+        assert_eq!(outputs[0].finish_reason, Some("abort"));
+    }
+
+    #[test]
+    fn request_timing_prefill_reports_its_local_completion() {
+        let mut p = OutputProcessor::new(
+            None,
+            1,
+            None,
+            Role::Prefill,
+            false,
+            NO_FINISH_LOG,
+            false,
+            None,
+        );
+        register(&mut p, "prefill", 3, 8, &[]);
+        let c = p
+            .commit(
+                &batch(&[("prefill", 3, 0, 3)], 1),
+                None,
+                &result(&[7], &[1]),
+            )
+            .unwrap();
+        assert!(c.outputs.is_empty());
+        let c = p.finish_prefill("prefill");
+        let timing = c.outputs[0].request_timing.as_ref().unwrap();
+        assert_eq!(timing.role, "prefill");
+        assert!(timing.events.accepted.is_some());
+        assert_eq!(timing.events.kv_ready, None);
+        assert_eq!(timing.kv_output_tokens, None);
+        assert_eq!(c.outputs[0].completion_tokens, 1);
+        assert!(p.finish_prefill("prefill").outputs.is_empty());
+    }
+
+    #[test]
+    fn request_timing_attaches_to_each_terminal_row_and_cancellation_stays_silent() {
+        let mut p = processor(None);
+        for rid in ["a", "b", "cancelled"] {
+            register(&mut p, rid, 3, 1, &[]);
+        }
+        p.mark_abort("cancelled", false);
+        let cancelled = p.reap_unscheduled("cancelled");
+        assert!(cancelled.outputs.is_empty());
+        let c = p
+            .commit(
+                &batch(&[("a", 3, 0, 3), ("b", 3, 0, 3)], 2),
+                None,
+                &result(&[7, 8], &[1, 1]),
+            )
+            .unwrap();
+        assert_eq!(c.outputs.len(), 2);
+        for output in &c.outputs {
+            assert!(output.request_timing.is_some());
+            assert_eq!(output.completion_tokens, 1);
+        }
+        assert_eq!(p.num_running(), 0);
+    }
 
     fn batch(rows: &[(&str, i32, i32, i32)], num_extends: usize) -> ForwardBatchView {
         // (rid, input_length, extend_prefix_len, prefill_length)
@@ -1736,12 +2409,15 @@ mod tests {
             output_logprobs: None,
             output_token_cumulative_probs: None,
             nan_flags: None,
+            // The device ends no request unless a test says so.
+            request_ends: Some(vec![0; lengths.len()]),
             next_input_ids: None,
             serving_compiles: None,
             grammar_terminated_at: None,
             input_token_logprobs: None,
             input_top_logprobs: None,
             output_top_logprobs: None,
+            full_vocab_topk: None,
         }
     }
 
@@ -1757,15 +2433,22 @@ mod tests {
             1,
             Some(4096),
             Role::Plain,
+            false,
             NO_FINISH_LOG,
             true,
             None,
         )
     }
 
+    fn register_state(p: &mut OutputProcessor, rid: String, mut state: RequestState) {
+        p.assign_admission(&mut state);
+        p.register(rid, state);
+    }
+
     fn register(p: &mut OutputProcessor, rid: &str, prompt: i64, max_new: i64, stop: &[i32]) {
         let stops: BTreeSet<i32> = stop.iter().copied().collect();
-        p.register(
+        register_state(
+            p,
             rid.to_owned(),
             RequestState::new(vec![0; prompt as usize], max_new, stops, true, None, false),
         );
@@ -1794,7 +2477,219 @@ mod tests {
             top_logprobs_num: top_k,
             computes_prompt_logprobs,
         });
-        p.register(rid.to_owned(), state);
+        register_state(p, rid.to_owned(), state);
+    }
+
+    fn register_full_vocab(p: &mut OutputProcessor, max_new: i64, stop: &[i32]) {
+        let mut state = RequestState::new(
+            vec![1, 2],
+            max_new,
+            stop.iter().copied().collect(),
+            false,
+            None,
+            true,
+        );
+        state.full_vocab_top_k = 2;
+        state.full_vocab_topk_vocab_size = 8;
+        register_state(p, "binary".into(), state);
+    }
+
+    fn full_vocab_row(token: i32) -> Vec<u8> {
+        [
+            token,
+            (-1f32).to_bits() as i32,
+            token,
+            (token + 1) % 8,
+            (-0.5f32).to_bits() as i32,
+            (-2f32).to_bits() as i32,
+        ]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect()
+    }
+
+    fn full_vocab_result(tokens: &[i32], lengths: &[i32]) -> ForwardResult {
+        ForwardResult {
+            full_vocab_topk: Some(FullVocabOutput {
+                logprobs: vec![-0.5; tokens.len()],
+                rows: tokens
+                    .iter()
+                    .flat_map(|&token| full_vocab_row(token))
+                    .collect(),
+                row_bytes: ts_wire::topk::row_bytes(2),
+            }),
+            // Binary requests must use the original-distribution value above.
+            output_logprobs: Some(vec![-9.0; tokens.len()]),
+            ..result(tokens, lengths)
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "full-vocabulary rows must match committed tokens")]
+    fn binary_output_refuses_a_short_committed_buffer() {
+        let mut p = processor(None);
+        register_full_vocab(&mut p, 1, &[]);
+        let state = p.states.get_mut("binary").unwrap();
+        state.output_ids.push(3);
+        state.finished_reason = Some(FinishReason::Length(1));
+        p.stream(&["binary"], &mut Vec::new());
+    }
+
+    #[test]
+    fn binary_rows_follow_accepted_tokens_and_stop_trimming() {
+        let mut p = processor(Some(3));
+        register_full_vocab(&mut p, 10, &[5]);
+        let first = p
+            .commit(
+                &batch(&[("binary", 2, 0, 2)], 1),
+                None,
+                &full_vocab_result(&[3], &[1]),
+            )
+            .unwrap();
+        assert_eq!(first.outputs[0].output_ids, [3]);
+        assert_eq!(first.outputs[0].output_full_vocab_topk, full_vocab_row(3));
+        let mut step = full_vocab_result(&[4, 5, 6], &[3]);
+        // A row after the stop is not committed or validated.
+        step.full_vocab_topk.as_mut().unwrap().rows[2 * ts_wire::topk::row_bytes(2)..].fill(0);
+        let done = p
+            .commit(&batch(&[("binary", 3, 0, 2)], 0), None, &step)
+            .unwrap();
+        let output = &done.outputs[0];
+        assert_eq!(output.output_ids, [4, 5]);
+        assert_eq!(output.completion_tokens, 3);
+        assert_eq!(output.output_logprobs, [-0.5; 2]);
+        assert_eq!(
+            output.output_full_vocab_topk,
+            [full_vocab_row(4), full_vocab_row(5)].concat()
+        );
+        assert_eq!(output.finish_reason, Some("stop"));
+        assert_eq!(done.released, ["binary"]);
+    }
+
+    #[test]
+    fn streamed_binary_rows_move_out_of_request_storage_without_repeating_the_prefix() {
+        let mut p = processor(Some(3));
+        register_full_vocab(&mut p, 8, &[]);
+        p.states.get_mut("binary").unwrap().stream = true;
+        let first = p
+            .commit(
+                &batch(&[("binary", 2, 0, 2)], 1),
+                None,
+                &full_vocab_result(&[3], &[1]),
+            )
+            .unwrap();
+        assert_eq!(first.outputs[0].output_full_vocab_topk, full_vocab_row(3));
+        assert!(p.states["binary"].output_full_vocab_topk.is_empty());
+        let second = p
+            .commit(
+                &batch(&[("binary", 3, 0, 2)], 0),
+                None,
+                &full_vocab_result(&[4, 5, -1], &[2]),
+            )
+            .unwrap();
+        assert_eq!(second.outputs[0].output_ids, [4, 5]);
+        assert_eq!(
+            second.outputs[0].output_full_vocab_topk,
+            [full_vocab_row(4), full_vocab_row(5)].concat()
+        );
+        assert!(p.states["binary"].output_full_vocab_topk.is_empty());
+        // Moving the next payload does not mutate a previously delivered output.
+        assert_eq!(first.outputs[0].output_full_vocab_topk, full_vocab_row(3));
+    }
+
+    #[test]
+    fn binary_rows_skip_unaccepted_and_ordinary_rows_in_a_mixed_spec_window() {
+        let mut p = processor(Some(3));
+        register(&mut p, "plain", 2, 10, &[]);
+        register_full_vocab(&mut p, 2, &[]);
+        let step = full_vocab_result(&[6, -1, -1, 3, 4, -1], &[1, 2]);
+        let done = p
+            .commit(
+                &batch(&[("plain", 3, 0, 2), ("binary", 3, 0, 2)], 0),
+                None,
+                &step,
+            )
+            .unwrap();
+        let output = done.outputs.iter().find(|row| row.rid == "binary").unwrap();
+        assert_eq!(output.output_ids, [3, 4]);
+        assert_eq!(output.output_logprobs, [-0.5, -0.5]);
+        assert_eq!(
+            output.output_full_vocab_topk,
+            [full_vocab_row(3), full_vocab_row(4)].concat()
+        );
+    }
+
+    #[test]
+    fn missing_or_corrupt_binary_rows_abort_without_contaminating_the_prefix() {
+        for rows in [
+            None,
+            Some(FullVocabOutput {
+                logprobs: vec![-0.5],
+                rows: vec![0; ts_wire::topk::row_bytes(2)],
+                row_bytes: ts_wire::topk::row_bytes(2),
+            }),
+        ] {
+            let mut p = processor(None);
+            register_full_vocab(&mut p, 10, &[]);
+            p.commit(
+                &batch(&[("binary", 2, 0, 2)], 1),
+                None,
+                &full_vocab_result(&[3], &[1]),
+            )
+            .unwrap();
+            let step = ForwardResult {
+                full_vocab_topk: rows,
+                ..result(&[4], &[1])
+            };
+            let done = p
+                .commit(&batch(&[("binary", 1, 0, 2)], 0), None, &step)
+                .unwrap();
+            let output = &done.outputs[0];
+            assert_eq!(output.finish_reason, Some("abort"));
+            assert!(output.output_ids.is_empty());
+            assert_eq!(output.completion_tokens, 1);
+            assert!(output.output_logprobs.is_empty());
+            assert!(output.output_full_vocab_topk.is_empty());
+            assert_eq!(done.released, ["binary"]);
+        }
+    }
+
+    #[test]
+    fn binary_row_errors_preserve_the_nan_abort_reason() {
+        for rows in [
+            None,
+            Some(FullVocabOutput {
+                logprobs: vec![f64::NAN],
+                rows: vec![0; ts_wire::topk::row_bytes(2)],
+                row_bytes: ts_wire::topk::row_bytes(2),
+            }),
+        ] {
+            let mut p = processor(None);
+            register_full_vocab(&mut p, 10, &[]);
+            let step = ForwardResult {
+                full_vocab_topk: rows,
+                nan_flags: Some(vec![1]),
+                ..result(&[3], &[1])
+            };
+            let done = p
+                .commit(&batch(&[("binary", 2, 0, 2)], 1), None, &step)
+                .unwrap();
+            assert_eq!(done.stats.nan_aborts, 1);
+            assert_eq!(done.outputs[0].finish_reason, Some("abort"));
+            assert_eq!(
+                done.outputs[0].finish_details,
+                Some(
+                    FinishReason::Abort {
+                        message: NUMERICAL_ERROR.to_owned(),
+                        err_type: AbortCode::NumericalError,
+                        status_code: None,
+                    }
+                    .details()
+                )
+            );
+            assert!(done.outputs[0].output_ids.is_empty());
+            assert!(done.outputs[0].output_full_vocab_topk.is_empty());
+        }
     }
 
     /// The forward result of a plan's rows: each row's logprob is
@@ -1823,7 +2718,7 @@ mod tests {
     fn register_history(p: &mut OutputProcessor, rid: &str, prompt: &[i32], output: &[i32]) {
         let mut state = RequestState::new(prompt.to_vec(), 8, BTreeSet::new(), true, None, false);
         state.output_ids = output.to_vec();
-        p.register(rid.to_owned(), state);
+        register_state(p, rid.to_owned(), state);
     }
 
     /// One forward over `rows` of (rid, slot, extend prefix length), the
@@ -1874,7 +2769,7 @@ mod tests {
             &state.prompt_ids,
         ));
         let mut p = processor(None);
-        p.register("r".to_owned(), state);
+        register_state(&mut p, "r".to_owned(), state);
 
         for (i, (token, expected)) in [(10, 1), (11, 2), (2, 2), (12, 2)].into_iter().enumerate() {
             let input_length = i as i32 + 1;
@@ -1886,6 +2781,58 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(committed.outputs[0].reasoning_tokens, expected);
+        }
+    }
+
+    #[test]
+    fn ttft_sampling_depends_on_pd_summary_settings_and_the_log_filter() {
+        use tracing::Level;
+
+        for (level, role, enabled, percentage, request_stats, expected) in [
+            (Level::INFO, Role::Prefill, true, 100, false, true),
+            (Level::INFO, Role::Decode, true, 100, false, true),
+            (Level::INFO, Role::Decode, true, 1, false, true),
+            (Level::INFO, Role::Prefill, true, 0, false, false),
+            (Level::INFO, Role::Decode, true, 0, true, false),
+            (Level::DEBUG, Role::Decode, true, 0, false, false),
+            (Level::WARN, Role::Decode, true, 100, true, false),
+            (Level::INFO, Role::Decode, false, 100, true, false),
+            (Level::INFO, Role::Plain, true, 100, true, false),
+            (Level::DEBUG, Role::Decode, true, 100, false, true),
+        ] {
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(level)
+                .with_writer(std::io::sink)
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                let processor = OutputProcessor::new(
+                    None,
+                    1,
+                    None,
+                    role,
+                    false,
+                    FinishLog {
+                        enabled,
+                        request_stats,
+                        ttft_percentage: percentage,
+                    },
+                    false,
+                    None,
+                );
+                let mut state =
+                    RequestState::new(vec![8, 9], 4, BTreeSet::new(), true, None, false);
+                // Room 4 is selected even at one percent sampling.
+                processor.sample_ttft(
+                    &mut state,
+                    Some(&ts_pd::BootstrapInfo {
+                        room: 4,
+                        host: "p".into(),
+                        port: 8080,
+                    }),
+                );
+                assert_eq!(state.ttft.is_some(), expected);
+                assert_eq!(processor.ttft_sampling_enabled(), expected);
+            });
         }
     }
 
@@ -1905,6 +2852,7 @@ mod tests {
                     1,
                     None,
                     role,
+                    false,
                     FinishLog {
                         enabled: true,
                         request_stats: false,
@@ -1924,9 +2872,12 @@ mod tests {
                         port: 8080,
                     };
                     processor.sample_ttft(&mut state, Some(&bootstrap));
-                    processor.register(rid.into(), state);
+                    register_state(&mut processor, rid.into(), state);
+                    processor.mark_submitted(rid, Instant::now());
+                    processor.bootstrapped(rid);
                     processor.bootstrapped(rid);
                     if role == Role::Prefill {
+                        processor.mark_planned(&[rid.into()], false);
                         processor.mark_scheduled(&[rid.into()]);
                         let committed = processor
                             .commit(&batch(&[(rid, 2, 0, 2)], 1), None, &result(&[10], &[1]))
@@ -1938,7 +2889,15 @@ mod tests {
                         }
                         processor.finish_prefill(rid);
                     } else {
-                        processor.remote_prefill_done(rid, 10, 1, None);
+                        processor.mark_planned(&[rid.into()], true);
+                        processor.remote_prefill_done(
+                            rid,
+                            10,
+                            1,
+                            None,
+                            None,
+                            (SystemTime::now(), Instant::now()),
+                        );
                         processor.finish_remote_prefill_only(rid);
                     }
                 }
@@ -1960,12 +2919,135 @@ mod tests {
             assert_eq!(summary["room"], 4);
             assert_eq!(summary["status"], "first_output");
             assert!(summary["phases_ms"]["bootstrap"].is_number());
+            assert!(summary["milestones_ms"]["submitted"].is_number());
         }
         assert_eq!(summaries[0]["prefill_chunks"], 1);
         assert!(summaries[0]["phases_ms"]["prefill"].is_number());
+        assert!(summaries[0]["phases_ms"]["ready_to_plan"].is_number());
+        assert!(summaries[0]["phases_ms"]["plan_to_dispatch"].is_number());
+        assert!(summaries[1]["phases_ms"]["remote_admission"].is_number());
+        assert!(summaries[1]["milestones_ms"]["first_planned"].is_null());
         assert!(summaries[0]["phases_ms"]["transfer_observe"].is_number());
         assert!(summaries[0]["phases_ms"]["output_pack"].is_number());
         assert!(summaries[1]["phases_ms"]["output_after_landing"].is_number());
+    }
+
+    #[test]
+    fn admission_failure_emits_one_ttft_breakdown() {
+        use std::{io::Read, os::unix::net::UnixStream};
+        for role in [Role::Prefill, Role::Decode] {
+            let (writer, mut reader) = UnixStream::pair().unwrap();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(move || writer.try_clone().unwrap())
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                let mut processor = OutputProcessor::new(
+                    None,
+                    1,
+                    None,
+                    role,
+                    false,
+                    FinishLog {
+                        enabled: true,
+                        request_stats: false,
+                        ttft_percentage: 100,
+                    },
+                    true,
+                    None,
+                );
+                let mut state =
+                    RequestState::new(vec![8, 9], 4, BTreeSet::new(), true, None, false);
+                processor.sample_ttft(
+                    &mut state,
+                    Some(&ts_pd::BootstrapInfo {
+                        room: 4,
+                        host: "p".into(),
+                        port: 8080,
+                    }),
+                );
+                state.abort("invalid request", true, Some(400));
+                let outputs = processor.publish_finished_at_admission("rejected", state);
+                assert_eq!(outputs.len(), 1);
+                assert!(processor.rids().is_empty());
+                let metrics = processor.take_request_metrics();
+                assert!(metrics.tpot_seconds.is_empty());
+                assert!(metrics.e2e_tpot_seconds.is_empty());
+            });
+            let mut log = String::new();
+            reader.read_to_string(&mut log).unwrap();
+            assert_eq!(log.matches("TTFTBreakdown ").count(), 1, "{log}");
+            assert_eq!(log.matches("event=ts_request_finished").count(), 1, "{log}");
+            assert!(log.contains("\"status\":\"abort\""), "{log}");
+        }
+    }
+
+    #[test]
+    fn sampled_milestones_keep_the_first_submission_and_each_plan_kind() {
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let mut processor = OutputProcessor::new(
+                None,
+                1,
+                None,
+                Role::Decode,
+                false,
+                FinishLog {
+                    enabled: true,
+                    request_stats: false,
+                    ttft_percentage: 100,
+                },
+                false,
+                None,
+            );
+            let mut state = RequestState::new(vec![8, 9], 4, BTreeSet::new(), true, None, false);
+            processor.sample_ttft(
+                &mut state,
+                Some(&ts_pd::BootstrapInfo {
+                    room: 4,
+                    host: "p".into(),
+                    port: 8080,
+                }),
+            );
+            register_state(&mut processor, "r".into(), state);
+            processor.mark_submitted("r", Instant::now());
+            processor.bootstrapped("r");
+            processor.mark_planned(&["r".into()], true);
+            let trace = processor.state("r").unwrap().ttft.as_ref().unwrap();
+            let first_submit = trace.submitted_ms.unwrap();
+            let remote_admitted = trace.remote_admitted_ms.unwrap();
+            assert!(trace.planned_ms.is_none());
+
+            processor.remote_prefill_done(
+                "r",
+                10,
+                0,
+                None,
+                None,
+                (SystemTime::now(), Instant::now()),
+            );
+            processor.mark_planned(&["r".into()], false);
+            processor.mark_scheduled(&["r".into()]);
+            let trace = processor.state("r").unwrap().ttft.as_ref().unwrap();
+            let first_plan = trace.planned_ms.unwrap();
+            let first_dispatch = trace.scheduled_ms.unwrap();
+            assert!(remote_admitted <= trace.transfer_done_ms.unwrap());
+            assert!(trace.transfer_done_ms.unwrap() <= first_plan);
+            assert!(first_plan <= first_dispatch);
+
+            processor.mark_submitted("r", Instant::now());
+            processor.mark_planned(&["r".into()], true);
+            processor.mark_planned(&["r".into()], false);
+            processor.mark_scheduled(&["r".into()]);
+            let trace = processor.state("r").unwrap().ttft.as_ref().unwrap();
+            assert_eq!(trace.submitted_ms, Some(first_submit));
+            assert_eq!(trace.remote_admitted_ms, Some(remote_admitted));
+            assert_eq!(trace.planned_ms, Some(first_plan));
+            assert_eq!(trace.scheduled_ms, Some(first_dispatch));
+        });
     }
 
     #[test]
@@ -1975,6 +3057,7 @@ mod tests {
             1,
             Some(4096),
             Role::Prefill,
+            false,
             NO_FINISH_LOG,
             true,
             None,
@@ -1984,7 +3067,7 @@ mod tests {
         state.created_time = 100.0;
         state.first_token_time = 100.25;
         state.output_ids = vec![7];
-        p.log_end("a", &state);
+        p.complete_request("a", &state, &mut []);
         let metrics = p.take_request_metrics();
         assert_eq!(metrics.ttft_seconds, vec![0.25]);
         assert_eq!(metrics.request_seconds.len(), 1);
@@ -1995,10 +3078,346 @@ mod tests {
         assert_eq!(p.take_request_metrics().completion_tokens, 0);
     }
 
+    fn stream_at(p: &mut OutputProcessor, rid: &str, now: f64) -> Option<StreamedOutput> {
+        OutputProcessor::stream_state(
+            rid,
+            p.states.get_mut(rid).unwrap(),
+            p.stream_interval,
+            p.spec_num_tokens,
+            p.metrics_enabled,
+            (p.metrics_enabled && p.role != Role::Prefill).then_some((&mut p.tpot_seconds, now)),
+        )
+    }
+
     #[test]
-    fn a_decode_landing_sets_the_first_token_boundary_and_reasoning_usage() {
-        let mut p =
-            OutputProcessor::new(None, 1, Some(4096), Role::Decode, NO_FINISH_LOG, true, None);
+    fn stream_tpot_uses_emitted_chunks_and_ignores_empty_outputs() {
+        let mut p = processor(Some(4));
+        p.stream_interval = 3;
+        register(&mut p, "r", 4, 20, &[]);
+        p.states.get_mut("r").unwrap().output_ids.extend([10, 11]);
+        assert_eq!(stream_at(&mut p, "r", 100.0).unwrap().output_ids, [10, 11]);
+        p.states.get_mut("r").unwrap().output_ids.push(12);
+        assert!(stream_at(&mut p, "r", 101.0).is_none());
+        p.states.get_mut("r").unwrap().output_ids.extend([13, 14]);
+        assert_eq!(
+            stream_at(&mut p, "r", 106.0).unwrap().output_ids,
+            [12, 13, 14]
+        );
+        p.stream_interval = 1;
+        assert!(stream_at(&mut p, "r", 110.0).unwrap().output_ids.is_empty());
+        p.states.get_mut("r").unwrap().output_ids.extend([15, 16]);
+        assert_eq!(stream_at(&mut p, "r", 112.0).unwrap().output_ids, [15, 16]);
+        p.states.get_mut("r").unwrap().finished_reason = Some(FinishReason::Length(7));
+        assert!(stream_at(&mut p, "r", 118.0).unwrap().output_ids.is_empty());
+        let state = p.states.remove("r").unwrap();
+        p.collect_stream_end(&state, 118.0);
+        let samples = p.take_request_metrics();
+        assert_eq!(samples.tpot_seconds, [2.0, 3.0]);
+        assert_eq!(samples.e2e_tpot_seconds, [18.0 / 5.0]);
+        let drained = p.take_request_metrics();
+        assert!(drained.tpot_seconds.is_empty());
+        assert!(drained.e2e_tpot_seconds.is_empty());
+    }
+
+    #[test]
+    fn disabled_and_prefill_outputs_do_not_keep_stream_metric_state() {
+        for (role, enabled) in [
+            (Role::Plain, false),
+            (Role::Decode, false),
+            (Role::Prefill, true),
+        ] {
+            let mut p =
+                OutputProcessor::new(None, 1, None, role, false, NO_FINISH_LOG, enabled, None);
+            register(&mut p, "r", 4, 8, &[]);
+            p.states.get_mut("r").unwrap().output_ids.push(10);
+            stream_at(&mut p, "r", 100.0).unwrap();
+            p.states.get_mut("r").unwrap().output_ids.push(11);
+            stream_at(&mut p, "r", 104.0).unwrap();
+            let state = p.states.remove("r").unwrap();
+            assert!(state.stream_output_timing.is_none());
+            p.collect_stream_end(&state, 106.0);
+            let samples = p.take_request_metrics();
+            assert!(samples.tpot_seconds.is_empty());
+            assert!(samples.e2e_tpot_seconds.is_empty());
+        }
+    }
+
+    #[test]
+    fn decode_bootstrap_clock_starts_when_it_is_emitted_and_abort_keeps_sent_tokens() {
+        let mut p = OutputProcessor::new(
+            None,
+            1,
+            None,
+            Role::Decode,
+            false,
+            NO_FINISH_LOG,
+            true,
+            None,
+        );
+        register(&mut p, "r", 4, 8, &[]);
+        p.remote_prefill_done("r", 7, 0, None, None, (SystemTime::now(), Instant::now()));
+        assert!(p.state("r").unwrap().stream_output_timing.is_none());
+        assert_eq!(stream_at(&mut p, "r", 100.0).unwrap().output_ids, [7]);
+        p.states.get_mut("r").unwrap().output_ids.extend([8, 9]);
+        assert_eq!(stream_at(&mut p, "r", 106.0).unwrap().output_ids, [8, 9]);
+        // The client disappears before this token can be sent.
+        p.states.get_mut("r").unwrap().output_ids.push(10);
+        p.mark_abort("r", false);
+        let before = wall_seconds();
+        assert!(p.finish_remote_prefill_only("r").outputs.is_empty());
+        let after = wall_seconds();
+        let samples = p.take_request_metrics();
+        assert_eq!(samples.tpot_seconds, [3.0]);
+        assert_eq!(samples.e2e_tpot_seconds.len(), 1);
+        // Only the two tokens actually sent after the bootstrap count.
+        assert!(samples.e2e_tpot_seconds[0] >= (before - 100.0) / 2.0);
+        assert!(samples.e2e_tpot_seconds[0] <= (after - 100.0) / 2.0);
+        assert!(p.take_request_metrics().e2e_tpot_seconds.is_empty());
+    }
+
+    #[test]
+    fn committed_streams_collect_e2e_on_normal_and_transfer_failure_ends() {
+        for transfer_failed in [false, true] {
+            let mut p = OutputProcessor::new(
+                None,
+                1,
+                None,
+                Role::Decode,
+                false,
+                NO_FINISH_LOG,
+                true,
+                None,
+            );
+            register(&mut p, "r", 4, 3, &[]);
+            p.states.get_mut("r").unwrap().created_time = wall_seconds() - 1.0;
+            p.remote_prefill_done("r", 7, 0, None, None, (SystemTime::now(), Instant::now()));
+            stream_at(&mut p, "r", wall_seconds()).unwrap();
+            let second = p
+                .commit(&batch(&[("r", 1, 0, 4)], 0), None, &result(&[8], &[1]))
+                .unwrap();
+            assert_eq!(second.outputs[0].output_ids, [8]);
+            let ended = if transfer_failed {
+                p.fail_transfer("r")
+            } else {
+                p.commit(&batch(&[("r", 1, 0, 4)], 0), None, &result(&[9], &[1]))
+                    .unwrap()
+            };
+            assert_eq!(ended.released, ["r"]);
+            let samples = p.take_request_metrics();
+            assert_eq!(
+                samples.tpot_seconds.len(),
+                if transfer_failed { 1 } else { 2 }
+            );
+            assert_eq!(samples.e2e_tpot_seconds.len(), 1);
+            let completed = if transfer_failed { 2 } else { 3 };
+            assert_eq!(samples.completion_tokens, completed);
+            assert_eq!(samples.completion_token_samples, [completed]);
+            assert_eq!(samples.request_seconds.len(), 1);
+            assert_eq!(samples.ttft_seconds.len(), 1);
+            assert_eq!(samples.decode_seconds.len(), 1);
+            assert_eq!(p.take_request_tokens(), (4, 0));
+        }
+    }
+
+    #[test]
+    fn one_chunk_requests_and_zero_token_finishes_have_no_tpot() {
+        for tokens in [vec![], vec![10], vec![10, 11, 12]] {
+            let mut p = processor(None);
+            register(&mut p, "r", 4, 8, &[]);
+            let state = p.states.get_mut("r").unwrap();
+            state.output_ids = tokens;
+            state.finished_reason = Some(FinishReason::Length(state.output_ids.len() as i64));
+            stream_at(&mut p, "r", 100.0).unwrap();
+            let state = p.states.remove("r").unwrap();
+            p.collect_stream_end(&state, 105.0);
+            let samples = p.take_request_metrics();
+            assert!(samples.tpot_seconds.is_empty());
+            assert!(samples.e2e_tpot_seconds.is_empty());
+        }
+    }
+
+    #[test]
+    fn request_acceptance_samples_include_bonus_and_drain_once_per_request() {
+        let mut p = processor(Some(3));
+
+        register(&mut p, "two_rounds", 1, 5, &[]);
+        p.commit(
+            &batch(&[("two_rounds", 1, 0, 1)], 1),
+            None,
+            &result(&[0], &[1]),
+        )
+        .unwrap();
+        p.commit(
+            &batch(&[("two_rounds", 3, 0, 1)], 0),
+            None,
+            &result(&[1, 2], &[2]),
+        )
+        .unwrap();
+        assert_eq!(
+            p.commit(
+                &batch(&[("two_rounds", 3, 0, 1)], 0),
+                None,
+                &result(&[3, 4], &[2]),
+            )
+            .unwrap()
+            .released,
+            ["two_rounds"]
+        );
+
+        register(&mut p, "one_round", 1, 4, &[]);
+        p.commit(
+            &batch(&[("one_round", 1, 0, 1)], 1),
+            None,
+            &result(&[10], &[1]),
+        )
+        .unwrap();
+        assert_eq!(
+            p.commit(
+                &batch(&[("one_round", 3, 0, 1)], 0),
+                None,
+                &result(&[11, 12, 13], &[3]),
+            )
+            .unwrap()
+            .released,
+            ["one_round"]
+        );
+
+        // Finishing during prefill has no verify round and emits no sample.
+        register(&mut p, "no_verify", 1, 1, &[]);
+        assert_eq!(
+            p.commit(
+                &batch(&[("no_verify", 1, 0, 1)], 1),
+                None,
+                &result(&[20], &[1]),
+            )
+            .unwrap()
+            .released,
+            ["no_verify"]
+        );
+
+        let samples = p.take_request_metrics();
+        // Three verify rounds across two requests produce exactly two samples.
+        // Each value includes every round's bonus token: (5 - 1) / 2 and 4 - 1.
+        assert_eq!(samples.spec_decode_accept_length_samples, [2.0, 3.0]);
+        assert_eq!(samples.completion_token_samples, [5, 4, 1]);
+        assert!(p
+            .take_request_metrics()
+            .spec_decode_accept_length_samples
+            .is_empty());
+    }
+
+    #[test]
+    fn completion_samples_preserve_request_counts_zeroes_and_drain_boundaries() {
+        let mut p = OutputProcessor::new(
+            None,
+            1,
+            None,
+            Role::Decode,
+            false,
+            NO_FINISH_LOG,
+            true,
+            None,
+        );
+        register(&mut p, "one", 4, 1, &[]);
+        p.remote_prefill_done("one", 7, 0, None, None, (SystemTime::now(), Instant::now()));
+        assert_eq!(p.finish_remote_prefill_only("one").released, ["one"]);
+
+        register(&mut p, "two", 4, 2, &[]);
+        p.remote_prefill_done("two", 7, 0, None, None, (SystemTime::now(), Instant::now()));
+        let committed = p
+            .commit(&batch(&[("two", 1, 0, 4)], 0), None, &result(&[8], &[1]))
+            .unwrap();
+        assert_eq!(committed.released, ["two"]);
+
+        register(&mut p, "zero", 4, 2, &[]);
+        p.mark_abort("zero", false);
+        assert_eq!(p.finish_remote_prefill_only("zero").released, ["zero"]);
+        let metrics = p.take_request_metrics();
+        assert_eq!(metrics.completion_tokens, 3);
+        assert_eq!(metrics.completion_token_samples, [1, 2, 0]);
+        let drained = p.take_request_metrics();
+        assert_eq!(drained.completion_tokens, 0);
+        assert!(drained.completion_token_samples.is_empty());
+        // Reaping an already removed request cannot duplicate its sample.
+        assert!(p.finish_remote_prefill_only("zero").released.is_empty());
+        assert!(p.take_request_metrics().completion_token_samples.is_empty());
+    }
+
+    #[test]
+    fn decode_ready_wait_starts_at_kv_landing_and_is_observed_once() {
+        let mut p = OutputProcessor::new(
+            None,
+            1,
+            None,
+            Role::Decode,
+            false,
+            NO_FINISH_LOG,
+            true,
+            None,
+        );
+        register(&mut p, "a", 4, 8, &[]);
+        assert!(p.take_decode_ready_at("a").is_none());
+        let before = Instant::now();
+        p.remote_prefill_done("a", 7, 0, None, None, (SystemTime::now(), Instant::now()));
+        let after = Instant::now();
+        let ready = p.take_decode_ready_at("a").unwrap();
+        assert!(before <= ready && ready <= after);
+        assert!(p.take_decode_ready_at("a").is_none());
+
+        register(&mut p, "cancelled", 4, 8, &[]);
+        p.remote_prefill_done(
+            "cancelled",
+            7,
+            0,
+            None,
+            None,
+            (SystemTime::now(), Instant::now()),
+        );
+        p.states.get_mut("cancelled").unwrap().to_abort = true;
+        assert!(p.take_decode_ready_at("cancelled").is_none());
+
+        register(&mut p, "finished", 4, 1, &[]);
+        p.remote_prefill_done(
+            "finished",
+            7,
+            0,
+            None,
+            None,
+            (SystemTime::now(), Instant::now()),
+        );
+        p.finish_remote_prefill_only("finished");
+        assert!(p.take_decode_ready_at("finished").is_none());
+    }
+
+    #[test]
+    fn decode_ready_wait_does_not_stamp_without_metrics() {
+        let mut p = OutputProcessor::new(
+            None,
+            1,
+            None,
+            Role::Decode,
+            false,
+            NO_FINISH_LOG,
+            false,
+            None,
+        );
+        register(&mut p, "a", 4, 8, &[]);
+        p.remote_prefill_done("a", 7, 0, None, None, (SystemTime::now(), Instant::now()));
+        assert!(p.take_decode_ready_at("a").is_none());
+    }
+
+    #[test]
+    fn a_decode_landing_seeds_the_bootstrap_without_starting_the_decode_window() {
+        let mut p = OutputProcessor::new(
+            None,
+            1,
+            Some(4096),
+            Role::Decode,
+            false,
+            NO_FINISH_LOG,
+            true,
+            None,
+        );
         register(&mut p, "a", 4, 8, &[]);
         let grammar = crate::grammar::ReasoningGrammar {
             continues: String::new(),
@@ -2013,20 +3432,21 @@ mod tests {
             &grammar,
             &state.prompt_ids,
         ));
-        p.remote_prefill_done("a", 7, 0, None);
+        p.remote_prefill_done("a", 7, 0, None, None, (SystemTime::now(), Instant::now()));
         let state = p.state("a").expect("still registered");
-        assert!(state.first_token_time > 0.0);
+        assert_eq!(state.first_token_time, 0.0);
         assert_eq!(state.output_ids, vec![7]);
         assert_eq!(state.reasoning_tokens.unwrap().count(), 1);
     }
 
     #[test]
-    fn decode_request_stats_use_the_bootstrap_arrival_without_an_exporter() {
+    fn decode_request_stats_start_at_the_first_local_output_without_an_exporter() {
         let mut p = OutputProcessor::new(
             None,
             1,
             None,
             Role::Decode,
+            false,
             FinishLog {
                 enabled: true,
                 request_stats: true,
@@ -2036,10 +3456,12 @@ mod tests {
             None,
         );
         register(&mut p, "r", 3, 8, &[]);
-        p.remote_prefill_done("r", 9, 0, None);
-        let first = p.state("r").unwrap().first_token_time;
+        p.remote_prefill_done("r", 9, 0, None, None, (SystemTime::now(), Instant::now()));
+        assert_eq!(p.state("r").unwrap().first_token_time, 0.0);
         p.commit(&batch(&[("r", 1, 0, 3)], 0), None, &result(&[10], &[1]))
             .unwrap();
+        let first = p.state("r").unwrap().first_token_time;
+        assert!(first > 0.0);
         let state = p.states.get_mut("r").unwrap();
         state.created_time = first - 1.0;
         let line = request_stats::stats_line(
@@ -2056,13 +3478,21 @@ mod tests {
 
     #[test]
     fn disabled_metrics_do_not_retain_finished_requests() {
-        let mut p =
-            OutputProcessor::new(None, 1, Some(4096), Role::Plain, NO_FINISH_LOG, false, None);
+        let mut p = OutputProcessor::new(
+            None,
+            1,
+            Some(4096),
+            Role::Plain,
+            false,
+            NO_FINISH_LOG,
+            false,
+            None,
+        );
         let mut state = RequestState::new(vec![1], 4, BTreeSet::new(), true, None, false);
         state.created_time = 100.0;
         state.first_token_time = 101.0;
         state.output_ids = vec![2, 3];
-        p.log_end("done", &state);
+        p.complete_request("done", &state, &mut []);
         let samples = p.take_request_metrics();
         assert!(samples.ttft_seconds.is_empty());
         assert!(samples.request_seconds.is_empty());
@@ -2071,12 +3501,61 @@ mod tests {
     }
 
     #[test]
+    fn peer_usage_counts_only_the_remote_prefix_used_at_the_first_commit() {
+        let mut p = processor(None);
+        register(&mut p, "r", 12, 1, &[]);
+        p.states.get_mut("r").unwrap().peer_usage = Some(crate::request::PeerUsage {
+            expected: Some(8),
+            window: Some((4, 10)),
+            disposition: "unused_after_landing",
+            ..Default::default()
+        });
+        p.commit(&batch(&[("r", 2, 8, 12)], 1), None, &result(&[0], &[1]))
+            .unwrap();
+        p.commit(&batch(&[("r", 2, 10, 12)], 1), None, &result(&[7], &[1]))
+            .unwrap();
+        assert_eq!(
+            p.take_request_metrics().peer_usage,
+            vec![(Some(8), 4, "used")]
+        );
+        assert!(p.take_request_metrics().peer_usage.is_empty());
+    }
+
+    #[test]
+    fn a_hinted_request_reports_one_terminal_local_reason() {
+        let mut p = processor(None);
+        for (outcome, reason, expected) in [
+            (
+                "admission",
+                Some("adaptive_recompute"),
+                Some("adaptive_recompute"),
+            ),
+            ("not_attempted", None, Some("not_attempted_unknown")),
+            ("pin", Some("adaptive_recompute"), None),
+        ] {
+            register(&mut p, "r", 12, 1, &[]);
+            let mut state = p.states.remove("r").unwrap();
+            state.peer_usage = Some(crate::request::PeerUsage {
+                disposition: outcome,
+                local_reason: reason.map(str::to_owned),
+                ..Default::default()
+            });
+            p.complete_request("r", &state, &mut []);
+            assert_eq!(
+                p.take_request_metrics().peer_local_reasons,
+                expected.into_iter().collect::<Vec<_>>()
+            );
+            assert!(p.take_request_metrics().peer_local_reasons.is_empty());
+        }
+    }
+
+    #[test]
     fn finished_requests_feed_prompt_and_cache_totals() {
         let mut p = processor(None);
         register(&mut p, "a", 12, 4, &[]);
         let mut state = p.states.remove("a").expect("registered above");
         state.cached_tokens = 3;
-        p.log_end("a", &state);
+        p.complete_request("a", &state, &mut []);
         assert_eq!(p.take_request_tokens(), (12, 3));
         // Draining is destructive: the next round must not report it again.
         assert_eq!(p.take_request_tokens(), (0, 0));
@@ -2134,6 +3613,47 @@ mod tests {
         // "a" recovers into slot 1 after "b" used it: reseed its prefix.
         let recovery = rows.seeds(&history_batch(&[("a", 1, 4)], 1), &p).unwrap();
         assert_eq!(recovery.unwrap().prefix_lengths, [4]);
+    }
+
+    #[test]
+    fn a_request_returning_to_an_earlier_slot_reseeds_its_decode_history() {
+        let mut p = processor(None);
+        register_history(&mut p, "a", &[10, 11, 12, 13], &[20, 21]);
+        let mut rows = HistoryRows::new(Some(3));
+        rows.seeds(&history_batch(&[("a", 1, 0)], 1), &p).unwrap();
+        rows.seeds(&history_batch(&[("a", 2, 0)], 0), &p).unwrap();
+        // The request advanced in slot 2 before a second restore returned
+        // it to slot 1. Slot 1 still names it, but holds an older history.
+        p.states.get_mut("a").unwrap().output_ids.extend([22, 23]);
+        let restored = history_batch(&[("a", 1, 0)], 0);
+        assert_eq!(
+            rows.seeds(&restored, &p).unwrap(),
+            Some(HistorySeeds {
+                slots: vec![1],
+                prefix_lengths: vec![7],
+                tokens: vec![vec![20, 21, 22]],
+            })
+        );
+        assert_eq!(rows.seeds(&restored, &p).unwrap(), None);
+    }
+
+    #[test]
+    fn a_request_returning_to_an_earlier_slot_reseeds_its_prefill_history() {
+        let mut p = processor(None);
+        register_history(&mut p, "a", &[10, 11, 12, 13, 14, 15], &[]);
+        let mut rows = HistoryRows::new(Some(3));
+        rows.seeds(&history_batch(&[("a", 1, 0)], 1), &p).unwrap();
+        rows.seeds(&history_batch(&[("a", 2, 2)], 1), &p).unwrap();
+        let restored = history_batch(&[("a", 1, 4)], 1);
+        assert_eq!(
+            rows.seeds(&restored, &p).unwrap(),
+            Some(HistorySeeds {
+                slots: vec![1],
+                prefix_lengths: vec![4],
+                tokens: vec![vec![11, 12, 13]],
+            })
+        );
+        assert_eq!(rows.seeds(&restored, &p).unwrap(), None);
     }
 
     #[test]
@@ -2375,10 +3895,26 @@ mod tests {
 
     #[test]
     fn the_decode_role_ships_no_prompt_logprobs() {
-        let mut p = OutputProcessor::new(None, 1, None, Role::Decode, NO_FINISH_LOG, true, None);
+        let mut p = OutputProcessor::new(
+            None,
+            1,
+            None,
+            Role::Decode,
+            false,
+            NO_FINISH_LOG,
+            true,
+            None,
+        );
         register_scored(&mut p, "r", vec![5, 6, 7], 0, 0, false);
         assert!(!p.state("r").unwrap().wants_input_logprobs());
-        p.remote_prefill_done("r", 9, 0, Some(-0.25));
+        p.remote_prefill_done(
+            "r",
+            9,
+            0,
+            Some(-0.25),
+            None,
+            (SystemTime::now(), Instant::now()),
+        );
         let decode = ForwardResult {
             output_logprobs: Some(vec![-0.5]),
             ..result(&[10], &[1])
@@ -2395,11 +3931,27 @@ mod tests {
 
     #[test]
     fn a_bootstrap_token_without_a_cumulative_probability_keeps_the_column_aligned() {
-        let mut p = OutputProcessor::new(None, 1, None, Role::Decode, NO_FINISH_LOG, true, None);
+        let mut p = OutputProcessor::new(
+            None,
+            1,
+            None,
+            Role::Decode,
+            false,
+            NO_FINISH_LOG,
+            true,
+            None,
+        );
         register_scored(&mut p, "r", vec![5, 6, 7], 0, 0, false);
         // The prefill node sends the first token's logprob, but no cumulative
         // probability.
-        p.remote_prefill_done("r", 9, 0, Some(-0.25));
+        p.remote_prefill_done(
+            "r",
+            9,
+            0,
+            Some(-0.25),
+            None,
+            (SystemTime::now(), Instant::now()),
+        );
         let decode = ForwardResult {
             output_logprobs: Some(vec![-0.5]),
             output_token_cumulative_probs: Some(vec![0.375]),
@@ -2434,7 +3986,16 @@ mod tests {
 
     #[test]
     fn the_prefill_role_ships_its_prompt_logprobs_with_its_final_output() {
-        let mut p = OutputProcessor::new(None, 1, None, Role::Prefill, NO_FINISH_LOG, true, None);
+        let mut p = OutputProcessor::new(
+            None,
+            1,
+            None,
+            Role::Prefill,
+            false,
+            NO_FINISH_LOG,
+            true,
+            None,
+        );
         register_scored(&mut p, "r", vec![5, 6, 7], 0, 0, true);
         let prompt = batch(&[("r", 3, 0, 3)], 1);
         let plan = p.logprob_plan(&prompt).input.unwrap();
@@ -2452,7 +4013,16 @@ mod tests {
 
     #[test]
     fn a_failed_transfer_ends_a_prefill_that_finished_computing() {
-        let mut p = OutputProcessor::new(None, 1, None, Role::Prefill, NO_FINISH_LOG, true, None);
+        let mut p = OutputProcessor::new(
+            None,
+            1,
+            None,
+            Role::Prefill,
+            false,
+            NO_FINISH_LOG,
+            true,
+            None,
+        );
         register(&mut p, "r", 3, 1, &[]);
         let committed = p
             .commit(&batch(&[("r", 3, 0, 3)], 1), None, &result(&[9], &[1]))
@@ -2488,8 +4058,16 @@ mod tests {
     fn a_failed_transfer_preserves_client_and_pause_abort_notifications() {
         for max_new in [1, 4] {
             for notify in [false, true] {
-                let mut p =
-                    OutputProcessor::new(None, 1, None, Role::Prefill, NO_FINISH_LOG, true, None);
+                let mut p = OutputProcessor::new(
+                    None,
+                    1,
+                    None,
+                    Role::Prefill,
+                    false,
+                    NO_FINISH_LOG,
+                    true,
+                    None,
+                );
                 register(&mut p, "r", 3, max_new, &[]);
                 p.commit(&batch(&[("r", 3, 0, 3)], 1), None, &result(&[9], &[1]))
                     .unwrap();
@@ -2507,9 +4085,150 @@ mod tests {
     }
 
     #[test]
+    fn a_nan_on_the_prefill_role_emits_a_terminal_abort() {
+        let mut p = OutputProcessor::new(
+            None,
+            1,
+            None,
+            Role::Prefill,
+            false,
+            NO_FINISH_LOG,
+            true,
+            None,
+        );
+        register(&mut p, "r", 3, 4, &[]);
+        let mut nan = result(&[9], &[1]);
+        nan.nan_flags = Some(vec![1]);
+
+        let committed = p.commit(&batch(&[("r", 3, 0, 3)], 1), None, &nan).unwrap();
+        assert_eq!(
+            kinds(&committed),
+            [
+                ("r".into(), ForwardEventKind::ExtendResult, vec![9]),
+                ("r".into(), ForwardEventKind::Abort, vec![]),
+            ]
+        );
+        assert_eq!(committed.stats.nan_aborts, 1);
+        assert_eq!(committed.outputs.len(), 1);
+        assert_eq!(committed.outputs[0].finish_reason, Some("abort"));
+        assert_eq!(committed.outputs[0].output_ids, [9]);
+        assert_eq!(
+            committed.outputs[0].finish_details,
+            Some(
+                FinishReason::Abort {
+                    message: NUMERICAL_ERROR.to_owned(),
+                    err_type: AbortCode::NumericalError,
+                    status_code: None,
+                }
+                .details()
+            )
+        );
+        assert_eq!(committed.released, ["r"]);
+        assert!(p.state("r").is_none());
+        assert!(p.fail_transfer("r").outputs.is_empty());
+        assert!(p.finish_prefill("r").outputs.is_empty());
+    }
+
+    #[test]
+    fn a_mid_chunk_nan_on_the_prefill_role_aborts_when_the_prompt_completes() {
+        let mut p = OutputProcessor::new(
+            None,
+            1,
+            None,
+            Role::Prefill,
+            false,
+            NO_FINISH_LOG,
+            true,
+            None,
+        );
+        register(&mut p, "r", 6, 4, &[]);
+
+        let mut first = result(&[0], &[1]);
+        first.nan_flags = Some(vec![1]);
+        let mid = p
+            .commit(&batch(&[("r", 3, 0, 6)], 1), None, &first)
+            .unwrap();
+        assert_eq!(
+            kinds(&mid),
+            [("r".into(), ForwardEventKind::ExtendResult, vec![])]
+        );
+        assert!(mid.outputs.is_empty());
+        assert!(mid.released.is_empty());
+        assert!(p.state("r").is_some());
+
+        let mut last = result(&[7], &[1]);
+        last.nan_flags = Some(vec![0]);
+        let done = p.commit(&batch(&[("r", 3, 3, 6)], 1), None, &last).unwrap();
+        assert_eq!(
+            kinds(&done),
+            [
+                ("r".into(), ForwardEventKind::ExtendResult, vec![7]),
+                ("r".into(), ForwardEventKind::Abort, vec![]),
+            ]
+        );
+        assert_eq!(done.stats.nan_aborts, 1);
+        assert_eq!(done.outputs.len(), 1);
+        assert_eq!(done.outputs[0].finish_reason, Some("abort"));
+        assert_eq!(done.outputs[0].output_ids, [7]);
+        assert_eq!(
+            done.outputs[0].finish_details,
+            Some(
+                FinishReason::Abort {
+                    message: NUMERICAL_ERROR.to_owned(),
+                    err_type: AbortCode::NumericalError,
+                    status_code: None,
+                }
+                .details()
+            )
+        );
+        assert_eq!(done.released, ["r"]);
+        assert!(p.state("r").is_none());
+    }
+
+    #[test]
+    fn a_nan_on_the_prefill_role_preserves_client_and_pause_abort_notifications() {
+        for notify in [false, true] {
+            let mut p = OutputProcessor::new(
+                None,
+                1,
+                None,
+                Role::Prefill,
+                false,
+                NO_FINISH_LOG,
+                true,
+                None,
+            );
+            register(&mut p, "r", 3, 4, &[]);
+            p.mark_abort("r", notify);
+            let mut nan = result(&[9], &[1]);
+            nan.nan_flags = Some(vec![1]);
+
+            let committed = p.commit(&batch(&[("r", 3, 0, 3)], 1), None, &nan).unwrap();
+            assert_eq!(
+                kinds(&committed),
+                [
+                    ("r".into(), ForwardEventKind::ExtendResult, vec![9]),
+                    ("r".into(), ForwardEventKind::Abort, vec![]),
+                ]
+            );
+            assert_eq!(committed.stats.nan_aborts, 0);
+            assert_eq!(committed.outputs.len(), usize::from(notify));
+            if notify {
+                assert_eq!(committed.outputs[0].finish_reason, Some("abort"));
+                assert_eq!(committed.outputs[0].output_ids, [9]);
+            }
+            assert_eq!(committed.released, ["r"]);
+            assert!(p.state("r").is_none());
+            assert!(p.fail_transfer("r").outputs.is_empty());
+        }
+    }
+
+    #[test]
     fn ngram_windows_follow_the_committed_tokens() {
-        let mut p = OutputProcessor::new(None, 1, None, Role::Plain, NO_FINISH_LOG, true, None);
-        p.register(
+        let mut p =
+            OutputProcessor::new(None, 1, None, Role::Plain, false, NO_FINISH_LOG, true, None);
+        register_state(
+            &mut p,
             "r".to_owned(),
             RequestState::new(vec![10, 11, 12, 13], 8, BTreeSet::new(), true, None, false),
         );
@@ -2537,6 +4256,7 @@ mod tests {
             output_lengths: vec![2, 1],
             output_logprobs: Some(vec![-0.25, -1.5, f64::NEG_INFINITY]),
             nan_flags: Some(vec![0, 1]),
+            request_ends: Some(vec![REQUEST_ENDED, 0]),
             next_input_ids: Some(vec![vec![5, 6], vec![]]),
             serving_compiles: None,
             grammar_terminated_at: Some(vec![-1, 0]),
@@ -2566,6 +4286,7 @@ mod tests {
             1,
             Some(4096),
             Role::Plain,
+            false,
             NO_FINISH_LOG,
             false,
             Some(trace),
@@ -2604,6 +4325,7 @@ mod tests {
             1,
             Some(4096),
             Role::Plain,
+            false,
             NO_FINISH_LOG,
             false,
             Some(trace),
@@ -2617,7 +4339,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_trace_starts_at_the_remote_token_before_local_dispatch() {
+    fn decode_trace_starts_at_the_first_local_output() {
         for (max_new, metrics_enabled) in [(1, false), (1, true), (2, false), (2, true)] {
             let (trace, received) = crate::trace::TracePublisher::for_tests(1.0);
             let mut p = OutputProcessor::new(
@@ -2625,13 +4347,14 @@ mod tests {
                 1,
                 Some(4096),
                 Role::Decode,
+                false,
                 NO_FINISH_LOG,
                 metrics_enabled,
                 Some(trace),
             );
             register(&mut p, "r", 4, max_new, &[]);
             p.states.get_mut("r").unwrap().created_time = wall_seconds();
-            p.remote_prefill_done("r", 7, 2, None);
+            p.remote_prefill_done("r", 7, 2, None, None, (SystemTime::now(), Instant::now()));
             let (_, prefill_done, first_token, _, _) = p
                 .state("r")
                 .unwrap()
@@ -2639,8 +4362,8 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .trace_points();
-            assert!(first_token > 0.0, "stamp arrival before any local decode");
-            assert_eq!(prefill_done, first_token);
+            assert!(prefill_done > 0.0, "stamp KV landing");
+            assert_eq!(first_token, 0.0, "the remote token does not start decode");
             if max_new == 1 {
                 assert_eq!(p.finish_remote_prefill_only("r").released, ["r"]);
             } else {
@@ -2653,21 +4376,25 @@ mod tests {
             }
             let record = received.recv_timeout(Duration::from_secs(5)).unwrap();
             assert_eq!(record.role, Role::Decode);
-            assert_eq!(record.first_token, first_token);
+            assert!(record.first_token > 0.0, "stamp the first local output");
+            assert!(record.first_token >= prefill_done);
             assert_eq!(record.prefill_done, prefill_done);
             assert_eq!(record.output_tokens, max_new);
             if max_new == 1 {
                 assert_eq!(record.scheduled, 0.0);
             } else {
-                assert!(record.scheduled >= first_token);
+                assert!(record.scheduled <= record.first_token);
             }
             let metrics = p.take_request_metrics();
             if metrics_enabled {
-                assert_eq!(metrics.ttft_seconds, [first_token - record.created]);
+                assert_eq!(metrics.ttft_seconds, [record.first_token - record.created]);
                 assert_eq!(metrics.request_seconds.len(), 1);
                 assert_eq!(metrics.decode_seconds.len(), 1);
-                assert_eq!(metrics.tpot_seconds.len(), usize::from(max_new > 1));
+                // Bootstrap and decode tokens are emitted together in this test.
+                assert!(metrics.tpot_seconds.is_empty());
+                assert!(metrics.e2e_tpot_seconds.is_empty());
                 assert_eq!(metrics.completion_tokens, max_new as u64);
+                assert_eq!(metrics.completion_token_samples, [max_new as u64]);
                 assert_eq!(p.take_request_tokens(), (4, 2));
             } else {
                 assert!(metrics.ttft_seconds.is_empty());
@@ -2675,6 +4402,7 @@ mod tests {
                 assert!(metrics.decode_seconds.is_empty());
                 assert!(metrics.tpot_seconds.is_empty());
                 assert_eq!(metrics.completion_tokens, 0);
+                assert!(metrics.completion_token_samples.is_empty());
                 assert_eq!(p.take_request_tokens(), (0, 0));
             }
         }
@@ -2688,6 +4416,7 @@ mod tests {
             1,
             None,
             Role::Decode,
+            false,
             NO_FINISH_LOG,
             false,
             Some(trace),
@@ -2710,6 +4439,7 @@ mod tests {
             1,
             Some(4096),
             Role::Prefill,
+            false,
             NO_FINISH_LOG,
             false,
             Some(trace),
@@ -2767,6 +4497,14 @@ mod tests {
     }
 
     #[test]
+    fn resident_tokens_include_waiting_prompts_and_committed_output() {
+        let mut p = processor(None);
+        register_history(&mut p, "decoding", &[1, 2, 3], &[7, 8]);
+        register_history(&mut p, "waiting", &[4, 5, 6, 7, 8], &[]);
+        assert_eq!(p.num_resident_tokens(), 10);
+    }
+
+    #[test]
     fn a_request_streams_until_its_stop_token() {
         let mut p = processor(None);
         register(&mut p, "r", 4, 10, &[2]);
@@ -2783,6 +4521,7 @@ mod tests {
             (vec![7], None)
         );
         assert_eq!(c.outputs[0].prompt_tokens, 4);
+        assert_eq!(p.num_resident_tokens(), 5);
 
         let c = p
             .commit(&batch(&[("r", 1, 0, 4)], 0), None, &result(&[8], &[1]))
@@ -2806,6 +4545,7 @@ mod tests {
         );
         assert_eq!(c.released, ["r"]);
         assert_eq!(p.num_running(), 0);
+        assert_eq!(p.num_resident_tokens(), 0);
     }
 
     #[test]
@@ -2951,6 +4691,146 @@ mod tests {
         }
     }
 
+    /// A processor whose cache defers its decode state to a request's end.
+    fn deferring_processor(spec_num_tokens: Option<usize>) -> OutputProcessor {
+        OutputProcessor::new(
+            spec_num_tokens,
+            1,
+            Some(4096),
+            Role::Plain,
+            true,
+            NO_FINISH_LOG,
+            true,
+            None,
+        )
+    }
+
+    #[test]
+    fn a_finish_the_device_did_not_see_publishes_nothing_when_state_is_deferred() {
+        // A grammar's end with no stop token (as under ignore_eos) and a
+        // client abort end where the device's stop criteria do not, so the
+        // deferred decode state is incomplete: the scheduler gets an abort.
+        // The client still sees the grammar's ordinary finish.
+        let mut p = deferring_processor(Some(3));
+        register(&mut p, "g", 2, 10, &[]);
+        p.attach_grammar("g", grammar());
+        p.commit(&batch(&[("g", 2, 0, 2)], 1), None, &result(&[0], &[1]))
+            .unwrap();
+        let mut verify = result(&[1, 8, 5], &[3]);
+        verify.grammar_terminated_at = Some(vec![1]);
+        let c = p
+            .commit(&batch(&[("g", 3, 0, 2)], 0), None, &verify)
+            .unwrap();
+        assert_eq!(c.outputs[0].finish_reason, Some("stop"));
+        assert_eq!(
+            kinds(&c),
+            [
+                ("g".into(), ForwardEventKind::ExtendResult, vec![1, 8, 5]),
+                ("g".into(), ForwardEventKind::Abort, vec![]),
+            ]
+        );
+
+        register(&mut p, "a", 2, 10, &[]);
+        p.commit(&batch(&[("a", 2, 0, 2)], 1), None, &result(&[3], &[1]))
+            .unwrap();
+        p.mark_abort("a", false);
+        let c = p
+            .commit(&batch(&[("a", 1, 0, 2)], 0), None, &result(&[4], &[1]))
+            .unwrap();
+        assert_eq!(c.events[1].kind, ForwardEventKind::Abort);
+    }
+
+    /// A result whose every row the device reports with `end`.
+    fn ended(tokens: &[i32], lengths: &[i32], end: i32) -> ForwardResult {
+        ForwardResult {
+            request_ends: Some(vec![end; lengths.len()]),
+            ..result(tokens, lengths)
+        }
+    }
+
+    #[test]
+    fn a_finish_the_device_saw_publishes_when_state_is_deferred() {
+        // A stop token and a spent budget end the request on the device too,
+        // which reports it with the deferred state complete.
+        let mut p = deferring_processor(None);
+        register(&mut p, "s", 2, 10, &[7]);
+        p.commit(&batch(&[("s", 2, 0, 2)], 1), None, &result(&[3], &[1]))
+            .unwrap();
+        let c = p
+            .commit(
+                &batch(&[("s", 1, 0, 2)], 0),
+                None,
+                &ended(&[7], &[1], REQUEST_ENDED),
+            )
+            .unwrap();
+        assert_eq!(c.events[1].kind, ForwardEventKind::Finish);
+
+        register(&mut p, "l", 2, 1, &[]);
+        let c = p
+            .commit(
+                &batch(&[("l", 2, 0, 2)], 1),
+                None,
+                &ended(&[3], &[1], REQUEST_ENDED),
+            )
+            .unwrap();
+        assert_eq!(c.outputs[0].finish_reason, Some("length"));
+        assert_eq!(c.events[1].kind, ForwardEventKind::Finish);
+    }
+
+    #[test]
+    fn a_deferred_state_publishes_on_the_device_word_alone() {
+        // The stop token ends the request here, but the device reports no
+        // end (its stop check saw another token): the state it holds may lack
+        // the finish, so the scheduler gets an abort.
+        let mut p = deferring_processor(None);
+        register(&mut p, "s", 2, 10, &[7]);
+        p.commit(&batch(&[("s", 2, 0, 2)], 1), None, &result(&[3], &[1]))
+            .unwrap();
+        let c = p
+            .commit(&batch(&[("s", 1, 0, 2)], 0), None, &result(&[7], &[1]))
+            .unwrap();
+        assert_eq!(c.outputs[0].finish_reason, Some("stop"));
+        assert_eq!(c.events[1].kind, ForwardEventKind::Abort);
+    }
+
+    #[test]
+    fn a_state_the_device_could_not_complete_is_an_engine_error() {
+        // The device ended the request but rejected a layer's commit: the
+        // state its finish would publish lacks accepted tokens.
+        let mut p = deferring_processor(None);
+        register(&mut p, "s", 2, 10, &[7]);
+        p.commit(&batch(&[("s", 2, 0, 2)], 1), None, &result(&[3], &[1]))
+            .unwrap();
+        let error = p
+            .commit(
+                &batch(&[("s", 1, 0, 2)], 0),
+                None,
+                &ended(&[7], &[1], REQUEST_ENDED_INCOMPLETE),
+            )
+            .unwrap_err();
+        assert!(matches!(error, CommitError::IncompleteDecodeState(rid) if rid == "s"));
+    }
+
+    #[test]
+    fn a_deferred_state_needs_the_device_request_ends() {
+        let mut p = deferring_processor(None);
+        register(&mut p, "s", 2, 10, &[7]);
+        let bare = ForwardResult {
+            request_ends: None,
+            ..result(&[3], &[1])
+        };
+        let error = p
+            .commit(&batch(&[("s", 2, 0, 2)], 1), None, &bare)
+            .unwrap_err();
+        assert!(matches!(error, CommitError::MissingColumn("request_ends")));
+        // A cache without deferred state needs no report.
+        let mut plain = processor(None);
+        register(&mut plain, "s", 2, 10, &[7]);
+        plain
+            .commit(&batch(&[("s", 2, 0, 2)], 1), None, &bare)
+            .unwrap();
+    }
+
     #[test]
     fn decode_rows_step_over_whole_verify_windows() {
         // Two decode rows with a 3-token window: row 0 keeps 2, row 1 keeps 3.
@@ -2976,8 +4856,16 @@ mod tests {
     fn a_verify_step_past_the_physical_extent_is_an_engine_error() {
         // A 4-token verify window over buffers holding 8 tokens: a request
         // at 4 committed tokens fits one more window exactly, not two.
-        let mut p =
-            OutputProcessor::new(Some(4), 1, Some(8), Role::Plain, NO_FINISH_LOG, true, None);
+        let mut p = OutputProcessor::new(
+            Some(4),
+            1,
+            Some(8),
+            Role::Plain,
+            false,
+            NO_FINISH_LOG,
+            true,
+            None,
+        );
         register(&mut p, "r", 3, 100, &[]);
         p.commit(&batch(&[("r", 3, 0, 3)], 1), None, &result(&[1], &[1]))
             .unwrap();
@@ -3022,7 +4910,8 @@ mod tests {
     #[test]
     fn sampled_logprobs_ride_with_their_tokens() {
         let mut p = processor(None);
-        p.register(
+        register_state(
+            &mut p,
             "r".to_owned(),
             RequestState::new(vec![0], 10, BTreeSet::new(), true, None, true),
         );
@@ -3038,7 +4927,8 @@ mod tests {
     fn cumulative_probabilities_follow_streamed_tokens_and_logprob_requests() {
         let mut p = processor(None);
         for (rid, logprobs) in [("scored", true), ("plain", false)] {
-            p.register(
+            register_state(
+                &mut p,
                 rid.to_owned(),
                 RequestState::new(vec![0], 4, BTreeSet::new(), true, Some(2), logprobs),
             );
@@ -3096,7 +4986,8 @@ mod tests {
     #[test]
     fn a_stop_token_cuts_cumulative_probabilities_with_its_verify_window() {
         let mut p = processor(Some(3));
-        p.register(
+        register_state(
+            &mut p,
             "r".to_owned(),
             RequestState::new(vec![0], 10, BTreeSet::from([7]), true, None, true),
         );

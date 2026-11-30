@@ -83,7 +83,20 @@ from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
-from utils import assert_no_triton_compile
+from utils import (
+    ARENA_DIM,
+    ARENA_HKV,
+    ARENA_HQ,
+    ARENA_LARGE_SLOTS,
+    ARENA_SMALL_SLOTS,
+    ARENA_TOKENS,
+    arena_caches,
+    arena_slots,
+    assert_no_triton_compile,
+    assert_warmup_covers,
+    needs_amd_arena_key,
+    skip_without_arena_memory,
+)
 
 if not torch.cuda.is_available():
     pytest.skip("CUDA required", allow_module_level=True)
@@ -2624,12 +2637,14 @@ def test_mla_token_count_reuses_compiled_tiles():
 
 
 def test_mla_token_count_needs_one_binary_per_token_tile():
-    """The token count is unspecialized: one count per token tile size warms
-    every count of that tile, including 1 and multiples of 16."""
+    """The token count is unspecialized: one launch under kernel warmup
+    prepares every token tile for every count, including 1 and multiples of
+    16."""
     from tokenspeed_kernel.ops.embedding.triton import (
         _mla_rope_set_kv_buffer_kernel,
         select_mla_kv_block_n,
     )
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
 
     heads, rank, rope = 4, 512, 64
     table = cos_sin_cache(rope)
@@ -2652,17 +2667,14 @@ def test_mla_token_count_needs_one_binary_per_token_tile():
         assert bytes_equal(out.query[..., :rank], q_nope)
         assert bytes_equal(cache[:count, 0, :rank], latent[:, :rank])
 
-    # Warm counts are neither 1 nor multiples of 16, a class the sweep never hits.
-    warm = (33, 257, 449, 673, 897, 1121)
+    def warm():
+        with kernel_warmup(enabled=True):
+            run(33)
+
     sweep = (1, 16, 48, 208, 224, 256, 320, 432, 448, 512, 640, 672, 768, 880, 896)
     sweep += (960, 1088, 1120, 1280, 1536)
-    tiles = {select_mla_kv_block_n(count, heads) for count in warm}
-    assert {select_mla_kv_block_n(count, heads) for count in sweep} <= tiles
-    for count in warm:
-        run(count)
-    with assert_no_triton_compile(_mla_rope_set_kv_buffer_kernel):
-        for count in sweep:
-            run(count)
+    assert {select_mla_kv_block_n(count, heads) for count in sweep} == set(range(1, 7))
+    assert_warmup_covers((_mla_rope_set_kv_buffer_kernel,), warm, run, sweep)
 
 
 @pytest.mark.parametrize("fused", ["composite", "triton"])
@@ -2745,7 +2757,7 @@ def test_the_fused_kernel_declines_the_storeless_form():
             solution=None,
             override="triton_mla_prologue",
         )
-    with pytest.raises(ValueError, match="native latent caches"):
+    with pytest.raises(ValueError, match="native or packed MXFP8 latent caches"):
         from tokenspeed_kernel.ops.attention.prologue import latent_store
 
         latent_store(
@@ -3186,3 +3198,42 @@ def test_relative_kv_convolution_of_extend_batches_takes_the_composite():
     assert bytes_equal(extend.q, run(True, "composite_gqa_prologue").q)
     with pytest.raises(ValueError):
         run(True, "triton_relative_gqa_prologue")
+
+
+# A small KV arena and one past 2 GiB: serving sizes the arena after startup's
+# warm-up (a small probe arena, then the full one), and on AMD Triton keys a
+# binary on whether a tensor's storage fits in 2 GiB, so the kernels that write
+# the arena do not specialize its pointers.
+@needs_amd_arena_key
+def test_gqa_prologue_serves_a_large_arena_with_the_small_arenas_binary():
+    skip_without_arena_memory()
+    q, k, v = split(
+        qkv(ARENA_TOKENS, ARENA_HQ, ARENA_HKV, ARENA_DIM, seed=3),
+        ARENA_HQ,
+        ARENA_HKV,
+        ARENA_DIM,
+    )
+
+    def write(slots: int, first: int):
+        k_cache, v_cache = arena_caches(slots)
+        loc = arena_slots(first)
+        gqa_prologue(
+            q,
+            k,
+            v,
+            norm=None,
+            rotary=None,
+            cache=HeadKVCache(k_cache, v_cache, None, loc),
+            query_dtype=q.dtype,
+            return_kv=False,
+            solution="triton",
+            override=None,
+        )
+        return k_cache[loc].clone(), v_cache[loc].clone()
+
+    small = write(ARENA_SMALL_SLOTS, 0)
+    # The large arena's rows sit past 2 GiB, at its far end.
+    with assert_no_triton_compile(_gqa_prologue_kernel):
+        large = write(ARENA_LARGE_SLOTS, ARENA_LARGE_SLOTS - ARENA_SMALL_SLOTS)
+    torch.cuda.synchronize()
+    assert bytes_equal(small[0], large[0]) and bytes_equal(small[1], large[1])

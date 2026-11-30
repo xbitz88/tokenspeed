@@ -21,6 +21,77 @@ The same synchronization is required for eager execution and graph replay.
 delayed global histogram atomics. It checks bucket counts, stable Top-K results
 and Top-P counter integrity for uniform and K+1 boundary inputs in both modes.
 
+The bucket counts also hold only while every radix pass reads the same input.
+With programmatic dependent launch (PDL), a kernel may start before the
+preceding kernel's stores are visible, and the softmax kernels signal launch
+completion while other threads of the block are still storing probabilities.
+Every kernel of the pipeline therefore calls `cudaGridDependencySynchronize()`
+before it touches global memory. A pass that histograms a row while softmax is
+still writing it counts values the later passes no longer see, which exceeds
+the output capacity in the same way as an undercount. `test/nvidia/ops/test_sampling_topk_pdl.py` runs the pipeline behind
+a producer that signals launch completion before it stores the probabilities,
+and checks the renormalized rows and the Top-P input pointers in both modes.
+
+## Packed probability sampling (`packed_verify.py`)
+
+`sample_probs` draws from already filtered and normalized FP32 rows.
+`verify_packed_chain` verifies CSR-packed target rows against the draft laws
+recorded when each proposal was drawn. Candidate column zero is the anchor;
+target row `i` verifies candidate column `i + 1` against draft row `i`.
+A request with `q` target rows verifies at most `q - 1` proposals and emits
+one residual or bonus token. A zero-row padding request emits nothing.
+The probability allocation may contain unused physical rows beyond the CSR
+boundary. No such row, or bonus draft row, is read.
+
+The row mapping and rejection rule follow
+[DeepInfer's sampler](https://github.com/deepseek-ai/DeepInfer/blob/a679bb86ce36e883a98a97733492b686e5b9a08e/deepinfer/model_executor/layers/sampler.py).
+The CuTe implementation operates on normalized probabilities; its RNG and
+FP32 scan have the explicit contracts below.
+
+Verification accepts a proposal `x` when `u < min(1, p(x) / q(x))`.
+At the first rejection it samples `max(p - exp(-5e-5) * q, 0)` normalized by
+its total mass. A recorded `q(x) > reject_draft_prob_threshold` marks an
+unavailable proposal and samples the full target law instead. When every
+proposal passes, the last target
+row supplies the bonus. For a zero-probability proposal, acceptance is one
+if its target probability is positive and zero otherwise. The outputs retain
+the fixed candidate width: `accept_length` includes the final token;
+`accept_index` contains `request * width + column` for that output prefix
+and -1 after it, while unused `predicts` entries are zero.
+
+The NVIDIA CuTe leaf uses one 256-thread CTA per request. Threads sum the
+vocabulary cooperatively and scan 1024-token tiles until the inverse CDF
+crosses the draw. It selects the first strict `CDF > u * total_mass` crossing,
+with the lowest-index argmax of the sampled weights as a roundoff fallback.
+A genuinely zero residual mass falls back to the target's lowest argmax.
+Proposal rows are read from the request-slot pool using `draft_pool_indices`;
+the runtime does not gather a batch-sized copy of the dense proposal table.
+Target-row and proposal-slot base addresses use 64-bit offsets, including
+the scalar acceptance reads. Far-end tests cover acceptance, rejection, and
+proposal sampling beyond 2^31 elements. Verification tests initialize only
+the addressed rows and slots.
+FP32 reduction order differs from CUDA/CUB and TileLang, so coins close to CDF boundaries
+can select different ids. This is a probability-law contract, not bitwise
+agreement with either implementation.
+
+Random numbers use Philox4x32-10. The key is the low and high 32-bit words of
+the request seed; the counter is `(position_low, position_high, rng_tag, 0)`.
+The upper 24 bits of result word zero, divided by `2**24`, form a draw in
+`[0, 1)`. `sample_probs` takes the encoded position directly. Verification
+encodes local step `i` as `positions[request] + i * 10000019`, modulo `2**64`.
+Depth streams are disjoint while a request's absolute-position span is below
+10,000,019; the native V4.1 1M context window fits within this range.
+Exported tags are `RNG_TAG_TARGET=0`, `RNG_TAG_DRAFT=1`, `RNG_TAG_ACCEPT=2`,
+`RNG_TAG_REJECT=3` and `RNG_TAG_BONUS=4`. The one-row verify case uses the
+bonus namespace too. This mapping is invariant to batch order, CSR packing
+and graph padding; its random bits need not match TileLang's generator.
+
+The compiled-function cache specializes only on device, operation, vocabulary
+and candidate width. Row counts, CSR values and tensor strides are runtime
+inputs. Warm the selected geometry before graph capture; replay uses the
+cached executable. Launches use ordinary CUDA stream ordering with PDL
+disabled, and CPU calls have no production fallback.
+
 ## Distributed argmax (`cute_dsl.py`)
 
 `distributed_argmax` returns the greedy token of logits left sharded over the
@@ -75,3 +146,61 @@ scratch as it found it, so captured walks replay as is. Against the unfused
 path the only difference is the FP32 summation order of the bias, which can
 flip a BF16 rounding and so a near-tie. In-shard exact ties go to the lowest
 id; `distributed_argmax`'s per-thread scan does not guarantee that.
+
+## Synthetic verify outputs (`write_synthetic_verify_outputs`)
+
+A benchmark run with a synthetic acceptance length `L` replaces each verify
+row's outputs: the drafts `candidates[r, 1:L]`, then the target token, zeros
+after them, the flat candidate index of each accepted token (`-1` past `L`)
+and `L - 1` accepted drafts. The target token is either given per row or read
+from the row's target predictions at column `L - 1`, and `L` past the verify
+width counts as the width. One Triton program writes one row, so a captured
+step pays one launch for the override; the CPU path is the torch reference.
+
+
+## Full-vocabulary binary scores
+
+`full_vocab_sum` folds `[rows, blocks]` FP32 partials in block order, starting
+from block zero. Its Triton leaf parallelizes rows only. The block-sum-exp leaf,
+Torch logarithm and tail logsumexp retain their existing arithmetic.
+`full_vocab_head` combines the head gather and its explicit FP32 subtraction
+form in one launch, including negative cross-entropy's sign-bit flip for
+non-NaN results. Head and pack share that arithmetic, preserving Torch's NaN
+representation as well as signed zero.
+`full_vocab_pack` gathers the prediction row and writes the sampled ID, tail
+bits, head IDs, head bits and private sampled-score bits in one launch. Both
+helpers have Torch reference leaves; GPU dispatch uses the kernel registry.
+The fused head and pack leaves are selected on NVIDIA. AMD keeps the Torch
+leaves because its fused subtraction does not preserve Torch's exceptional
+NaN payload/sign bits. The full-vocabulary output contract is unchanged.
+
+Row counts and strides are runtime inputs; only vocabulary geometry, K and
+subtraction form specialize the helpers. No helper keeps persistent buffers.
+The full output/ownership contract is in
+[full-vocabulary output](../../../../../docs/design/full-vocabulary-output.md).
+
+
+### Selected full-vocabulary rows
+
+Optional SM90/Torch 2.9.0 leaves defer exact head/tail scoring until GPU acceptance
+and stop trimming are known. A fixed-size source-row mask preserves graph shapes;
+blocks skip inactive rows without downloading a row count. The normalizer remains
+available before sampling for scalar-logprob reuse. Raw logits are copied before
+the sampler can overwrite them.
+
+The CUDA Top-K keeps the matching Torch radix/gather/sort semantics. Tail head IDs
+are a bitset loaded by the matching ATen max and sum reduction trees; the exp
+transform is fused into sum loads. The final sum write applies CUDA `logf`, then
+separately rounded addition and subtraction, without changing the reduction tree.
+Its inputs are original logits; the full normalizer's `(row_max + log_z)`
+addition also runs in this write, preserving the reference expression's rounding.
+Head-bitset clearing and marking share a CTA. There is no probability-complement
+tail and no row compaction that changes the reduction's launch geometry. Full-row scoring can
+reuse Top-K's maximum, with a GPU first-index fallback for zero/non-finite values.
+The copied PyTorch selection code and its license live under `thirdparty/cuda`.
+See `docs/design/full-vocabulary-output.md` for the build command and bounds.
+
+`full_vocab_pack` also accepts an absent materialized head and computes its
+selected scores in the packing kernel. `FullVocabScores.logprobs` materializes
+a head for inspection; normal packing avoids that launch and allocation.
+Explicitly supplied head values still retain their original bits.
