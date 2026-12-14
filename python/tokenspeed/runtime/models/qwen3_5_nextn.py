@@ -47,6 +47,7 @@ from tokenspeed.runtime.layers.quantization.utils import (
 )
 from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
+from tokenspeed.runtime.models.base.causal_lm import tied_lm_head_logits_processor
 from tokenspeed.runtime.models.qwen3_5 import (
     Qwen3_5AttentionDecoderLayer,
     Qwen3_5ForCausalLM,
@@ -124,7 +125,7 @@ class Qwen3_5DraftAttentionDecoderLayer(Qwen3_5AttentionDecoderLayer):
         ctx: ForwardContext,
     ) -> None:
         """The layer up to its attention prologue: write each row's K/V to ``slots``."""
-        # The layer's input norm as forward_layer opens it without a residual.
+        # The layer's input norm as forward opens it without a residual.
         hidden_states, _ = self.comm_manager.input_reduce_norm(hidden_states, None)
         hidden_states = self.comm_manager.pre_attn_comm(hidden_states, ctx)
         q, k, v, _ = self._project_qkv(hidden_states)
@@ -219,18 +220,23 @@ class Qwen3_5ForConditionalGenerationNextN(nn.Module):
                     prefix=add_prefix("lm_head", prefix),
                 )
 
-        # The shared target head follows mapping.lm_head. Under attention DP
-        # its replicated vocabulary can differ from the attention TP layout.
-        self.logits_processor = LogitsProcessor(
-            config,
-            skip_all_gather=self.mapping.attn.has_dp,
-            tp_rank=self.mapping.lm_head.tp_rank,
-            tp_size=self.mapping.lm_head.tp_size,
-            tp_group=self.mapping.lm_head.tp_group,
-            do_argmax=True,
-            attn_tp_size=self.mapping.attn.tp_size,
-            dp_lm_head_tp=self.mapping.attn.has_dp and self.mapping.lm_head.has_tp,
-        )
+        if config.tie_word_embeddings:
+            self.logits_processor = tied_lm_head_logits_processor(
+                LogitsProcessor, config, self.mapping, do_argmax=True
+            )
+        else:
+            # The shared target head follows mapping.lm_head. Under attention DP
+            # its replicated vocabulary can differ from the attention TP layout.
+            self.logits_processor = LogitsProcessor(
+                config,
+                skip_all_gather=self.mapping.attn.has_dp,
+                tp_rank=self.mapping.lm_head.tp_rank,
+                tp_size=self.mapping.lm_head.tp_size,
+                tp_group=self.mapping.lm_head.tp_group,
+                do_argmax=True,
+                attn_tp_size=self.mapping.attn.tp_size,
+                dp_lm_head_tp=self.mapping.attn.has_dp and self.mapping.lm_head.has_tp,
+            )
 
     def get_hot_token_id(self):
         return None

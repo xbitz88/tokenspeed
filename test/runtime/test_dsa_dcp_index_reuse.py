@@ -139,7 +139,7 @@ def _decode_layer(layer, ctx, page_table, seq_lens, q_len):
         query_rows=lambda start, end: query[start:end],
         weights=torch.zeros(rows, 4),
         quantized_query=None,
-        packed_query=None,
+        scaled_query=None,
     )
     record = layer._compute_decode_topk_indices_portable(
         indexer_output=output,
@@ -333,7 +333,7 @@ def owned_prefill(monkeypatch):
         assert local_table.shape[1] >= kw["columns"]
         plans.append((q.shape[0], kw["columns"]))
         empty = torch.zeros((0, 0), dtype=torch.int32)
-        return DSAIndexCandidatePages("fake", empty, empty, empty, empty)
+        return DSAIndexCandidatePages("fake", empty, empty, empty, 1, empty)
 
     def select(q, weights, index_k_cache, page_table, requests, causal, **kw):
         selects.append((kw["metadata"], requests, causal))
