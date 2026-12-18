@@ -108,7 +108,13 @@ kernel suite once. New files enter the corresponding remainder partition.
 On AMD runners, `ut-tokenspeed-kernel-part-amd-monokernel` runs
 `test/amd/gfx950/ops/monokernel/` and `ut-tokenspeed-kernel-part-amd-ops` runs
 `test/ops/`. `ut-tokenspeed-kernel` runs the rest, preserving its separate
-numerics, TRT-LLM communication, and CUDA processes.
+numerics, TRT-LLM communication, and CUDA processes. As in parts ii–v, the
+`test/ops/` files and the single-GPU `test/amd/` files run in four
+pytest-xdist workers that share the GPU. The monokernel tests, whose
+persistent launches need all their workgroups resident at once, the Iris
+tests, whose mock ranks spin on each other's flags, and the hipBLASLt tuning
+tests run without other workers. The AMD kernel tasks install the kernel
+packages only (`install_kernel_deps_rocm.sh`), without building the engine.
 
 All runners split the `runtime-1gpu` suite across `ut-runtime-1gpu-part-i` and
 `ut-runtime-1gpu-part-ii`, which balance test files by their registered
@@ -705,7 +711,9 @@ the readiness probe plus eval/perf stages in the first node's client workspace.
 Keeping the workspaces separate prevents concurrent install stages from writing
 the same source tree. The server command is identical on every node. TokenSpeed derives
 `nnodes`, `node_rank`, and the rendezvous address from the Slurm step
-variables. Do not add those flags to the task's server command. When the
+variables. Do not add those flags to the task's server command. The script
+tees the server step's output into `server.log` in the job's artifact
+directory, where the client step reads its startup spans. When the
 client step exits, the script terminates the server step and removes each
 node's local snapshot.
 
@@ -1063,6 +1071,26 @@ any explicit error found in the task's log. Each task's container step is named
 code from Slurm accounting, or notes that Slurm recorded no step for the task.
 The packed-job summary links to the full artifact and lists each task's log
 filename.
+
+Each `result.json` also records the task's wall time and its serving startup
+time. `pipeline.py` serves every task with `TOKENSPEED_STARTUP_TIMING=1`, so
+each server, including one a test starts itself, logs its startup phases (see
+[Measure startup timing](../../docs/guides/startup-timing.md)).
+
+| Field | Meaning |
+| --- | --- |
+| `started_at`, `duration_s` | Task start (UTC) and wall time, from runner setup to the result. |
+| `command_results[].started_at`, `command_results[].duration_s` | Start (UTC) and wall time of each command. |
+| `serving_startup.waits` | One entry per managed-server launch, or per readiness wait for an external server, across all attempts: `attempt`, `started_at`, `duration_s` to readiness or failure, and `ready`. |
+| `serving_startup.phases` | Per startup phase: `spans`, `errors`, `max_duration_s` (slowest process, summing repeated spans per process), `total_duration_s` (all ranks and servers), `jit_compiles` (summed) and `max_jit_compile_s` (slowest process, summed per process). |
+| `serving_startup.spans` | Every finished span, with `source` naming `server.log` (the managed server's log, or the multi-node server step's output), a per-role log under `.ci-artifacts/` announced by a disaggregated serve script, or the `command_results` entry whose output held it. |
+
+`serving_startup.phases` and `.spans` cover the last attempt, like
+`command_results`.
+
+Each `manifest.json` row also carries the job's Slurm `submitted` and `started`
+timestamps and `queue_s`, the seconds between them (null for a job that never
+started). Packed tasks share their allocation's queue time.
 
 The manual `Slurm Dispatch` GitHub workflow runs on the organization runner
 with the `slurm-dispatch` label. That runner belongs on the Slurm coordinator
