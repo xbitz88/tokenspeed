@@ -82,10 +82,6 @@ export default defineConfig({
             text: "DeepSeek-V4.1-Flash",
             link: "/recipes/deepseek-v4-1-flash"
           },
-          {
-            text: "Adaptive DSpark verification for DeepSeek-V4.1",
-            link: "/guides/dsv41-adaptive-dspark"
-          },
           { text: "GLM-5.3", link: "/recipes/glm-5-3" },
           { text: "GLM-5.3-Flash", link: "/recipes/glm-5-3-flash" },
           { text: "gpt-oss-20b / gpt-oss-120b", link: "/recipes/gpt-oss" },
@@ -96,10 +92,6 @@ export default defineConfig({
             link: "/recipes/kimi-k2-5-k2-6"
           },
           { text: "Kimi K3", link: "/recipes/kimi-k3" },
-          {
-            text: "Kimi K3 on Hopper with PD, DeepEP, and DSpark",
-            link: "/guides/kimi-k3-hopper-pd"
-          },
           { text: "Kimi K3.1 Pro", link: "/recipes/kimi-k3-1-pro" },
           { text: "MiniMax-M3", link: "/recipes/minimax-m3" },
           { text: "MiniMax-M3.1-Flash", link: "/recipes/minimax-m3-1" },
@@ -107,10 +99,6 @@ export default defineConfig({
           {
             text: "Nemotron 3 Super",
             link: "/recipes/nemotron-3-super"
-          },
-          {
-            text: "Qwen3-0.6B on Ascend NPU",
-            link: "/recipes/qwen3"
           },
           { text: "Qwen3.8", link: "/recipes/qwen3-8" },
           {
@@ -263,7 +251,7 @@ export default defineConfig({
           },
           {
             text: "FP8 block storage with BF16 computation",
-            link: "/w8a16-fp8-block"
+            link: "/guides/w8a16-fp8-block"
           }
         ]
       },
@@ -277,9 +265,9 @@ export default defineConfig({
           },
           {
             text: "Ascend NPU ARM operator CI",
-            link: "/npu-operator-ci"
+            link: "/operations/npu-operator-ci"
           },
-          { text: "Metric output plugins", link: "/metrics-plugins" }
+          { text: "Metric output plugins", link: "/operations/metrics-plugins" }
         ]
       },
       {
